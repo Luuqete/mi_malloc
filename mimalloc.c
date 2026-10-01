@@ -2,7 +2,7 @@
 #include <stdio.h> 
 #include <string.h>
 #include "./mimalloc.h"
-#define DEBUGGIN 0
+#define DEBUGGIN 1
 
 #define DEBUGGING_MESSAGE(...)                                  \
     do {                                                        \
@@ -15,22 +15,78 @@
 block* first = NULL;
 block* last = NULL;
 
+size_t align_size(size_t size)
+{
+    return (size + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
+}
+
 void showBlock(block* data){
     if(data != NULL){
-        DEBUGGING_MESSAGE("size: %i \n",data->size);
+        DEBUGGING_MESSAGE("size: %li \n",data->size);
         DEBUGGING_MESSAGE("free: %i \n",data->free);
         DEBUGGING_MESSAGE("nextNull: %i \n",data->next == NULL);
-        DEBUGGING_MESSAGE("path %i \n",data);
+        DEBUGGING_MESSAGE("path %p \n",(void*)data);
     } else {
         DEBUGGING_MESSAGE("NULL \n");
     }
 }
 
+void try_collapse(block* blockData){
+    block* next = blockData->next;
+    if(blockData == NULL){
+        return;
+    }
+    DEBUGGING_MESSAGE("CHECK COLLAPSE\n");
+    if(((blockData->free && next != NULL && next->free))){
+        DEBUGGING_MESSAGE("COLLAPSE\n");
+        blockData->size += sizeof(block) + next->size;
+        blockData->next = next->next;
+        if(next->next != NULL){
+            next->next->prev = blockData;
+        }
+    } 
+    
+    if(blockData->prev != NULL){
+        DEBUGGING_MESSAGE("LET'S COLLAPSE PREV\n");
+        try_collapse(blockData->prev);
+    }
+    DEBUGGING_MESSAGE("AFTER TRY COLLAPSE\n");
+    showBlock(blockData);
+}
 
-void* mi_malloc(int size){
+void trySplit(block* blockData, int sizeMin){
+    DEBUGGING_MESSAGE("CHECK SPLIT\n");
+    if(blockData->size >= sizeMin + sizeof(block) + MIN_SIZE){
+        DEBUGGING_MESSAGE("LET'S SPLIT\n");
+        block* aux =  (block*)((char*)blockData + sizeof(block) + sizeMin);
+        aux->size = blockData->size - sizeof(block) - sizeMin;
+        aux->free = true;
+        aux->next = blockData->next;
+        aux->prev = blockData;
+        aux->data = (void*)(aux + 1);
+        if(aux->next != NULL){
+            DEBUGGING_MESSAGE("7\n");
+            aux->next->prev = aux;
+        }
+
+        if(blockData == last){
+            last = aux;
+        }
+        DEBUGGING_MESSAGE("8\n");
+        blockData->size = sizeMin;
+        DEBUGGING_MESSAGE("9\n");
+        blockData->next = aux;
+        DEBUGGING_MESSAGE("AFTER SPLIT BLOCKDATA\n");
+        showBlock(blockData);
+        DEBUGGING_MESSAGE("AFTER SPLIT AUX\n");
+        showBlock(aux);
+    }
+}
+
+void* mi_malloc(size_t s){
+    size_t size = align_size(s);
     block* toRet = NULL;
-
-    DEBUGGING_MESSAGE("Solicitado %i \n",size);
+    DEBUGGING_MESSAGE("Solicitado %li \n",size);
 
     if(first != NULL){
 
@@ -40,12 +96,14 @@ void* mi_malloc(int size){
         showBlock(aux);
         while( aux != NULL && !(aux->free == true && aux->size >= size)){
             aux = aux->next;
+            //printf("aux es last%i\n",aux==last);
             DEBUGGING_MESSAGE("bloque candidato\n");
             showBlock(aux);
         }
         if(aux != NULL){
 
-            DEBUGGING_MESSAGE("Se encontró bloque libre, dirección: %i \n",aux);
+            DEBUGGING_MESSAGE("Se encontró bloque libre, dirección: %p \n",(void*)aux);
+            trySplit(aux,size);
             aux->free = false;
             return aux->data;
         }
@@ -53,7 +111,7 @@ void* mi_malloc(int size){
     }
 
     toRet = (block*)sbrk(sizeof(block) + size);
-    DEBUGGING_MESSAGE("No se encontró bloque libre, se creó un bloque en la dirección: %i \n",toRet);
+    DEBUGGING_MESSAGE("No se encontró bloque libre, se creó un bloque en la dirección: %p \n",(void*)toRet);
 
     if(toRet==(block*)-1){
         return NULL;
@@ -66,9 +124,11 @@ void* mi_malloc(int size){
     toRet->free = false;
     toRet->data = toRet + 1;
     toRet->next = NULL;
+    toRet->prev = NULL;
     if(last != toRet){
         last->next = toRet;
-    }
+        toRet->prev = last;
+    } 
     last = toRet;
     
     
@@ -83,4 +143,5 @@ void mi_free(void* dataPointer){
     DEBUGGING_MESSAGE("\n");
     showBlock(blockData);
     DEBUGGING_MESSAGE("\n");
+    try_collapse(blockData);
 }
