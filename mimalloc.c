@@ -2,7 +2,8 @@
 #include <stdio.h> 
 #include <string.h>
 #include "./mimalloc.h"
-#define DEBUGGIN 1
+#define DEBUGGIN 0
+#define BLOCK_SIZE sizeof(block)
 
 #define DEBUGGING_MESSAGE(...)                                  \
     do {                                                        \
@@ -15,8 +16,7 @@
 block* first = NULL;
 block* last = NULL;
 
-size_t align_size(size_t size)
-{
+size_t align_size(size_t size) {
     return (size + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
 }
 
@@ -32,17 +32,20 @@ void showBlock(block* data){
 }
 
 void try_collapse(block* blockData){
-    block* next = blockData->next;
     if(blockData == NULL){
         return;
     }
+    block* next = blockData->next;
     DEBUGGING_MESSAGE("CHECK COLLAPSE\n");
     if(((blockData->free && next != NULL && next->free))){
         DEBUGGING_MESSAGE("COLLAPSE\n");
-        blockData->size += sizeof(block) + next->size;
+        blockData->size += BLOCK_SIZE + next->size;
         blockData->next = next->next;
         if(next->next != NULL){
             next->next->prev = blockData;
+        }
+        if(next == last){
+            last = blockData;
         }
     } 
     
@@ -54,27 +57,25 @@ void try_collapse(block* blockData){
     showBlock(blockData);
 }
 
-void trySplit(block* blockData, int sizeMin){
+void trySplit(block* blockData, size_t sizeMin){
     DEBUGGING_MESSAGE("CHECK SPLIT\n");
-    if(blockData->size >= sizeMin + sizeof(block) + MIN_SIZE){
+    if(blockData->size >= sizeMin + BLOCK_SIZE + MIN_SIZE){
         DEBUGGING_MESSAGE("LET'S SPLIT\n");
-        block* aux =  (block*)((char*)blockData + sizeof(block) + sizeMin);
-        aux->size = blockData->size - sizeof(block) - sizeMin;
+        block* aux =  (block*)((char*)blockData + BLOCK_SIZE + sizeMin);
+        aux->size = blockData->size - BLOCK_SIZE - sizeMin;
         aux->free = true;
         aux->next = blockData->next;
         aux->prev = blockData;
         aux->data = (void*)(aux + 1);
+        blockData->next = aux;
         if(aux->next != NULL){
-            DEBUGGING_MESSAGE("7\n");
             aux->next->prev = aux;
         }
 
         if(blockData == last){
             last = aux;
         }
-        DEBUGGING_MESSAGE("8\n");
         blockData->size = sizeMin;
-        DEBUGGING_MESSAGE("9\n");
         blockData->next = aux;
         DEBUGGING_MESSAGE("AFTER SPLIT BLOCKDATA\n");
         showBlock(blockData);
@@ -83,39 +84,24 @@ void trySplit(block* blockData, int sizeMin){
     }
 }
 
-void* mi_malloc(size_t s){
-    size_t size = align_size(s);
-    block* toRet = NULL;
-    DEBUGGING_MESSAGE("Solicitado %li \n",size);
-
-    if(first != NULL){
-
-        DEBUGGING_MESSAGE("Comienza la busqueda de un bloque libre\n");
-        block* aux = first;
+block* lookForFreeBlock(size_t size){
+    DEBUGGING_MESSAGE("Comienza la busqueda de un bloque libre\n");
+    block* aux = first;
+    DEBUGGING_MESSAGE("bloque candidato\n");
+    showBlock(aux);
+    while( aux != NULL && !(aux->free == true && aux->size >= size)){
+        aux = aux->next;
         DEBUGGING_MESSAGE("bloque candidato\n");
         showBlock(aux);
-        while( aux != NULL && !(aux->free == true && aux->size >= size)){
-            aux = aux->next;
-            //printf("aux es last%i\n",aux==last);
-            DEBUGGING_MESSAGE("bloque candidato\n");
-            showBlock(aux);
-        }
-        if(aux != NULL){
-
-            DEBUGGING_MESSAGE("Se encontró bloque libre, dirección: %p \n",(void*)aux);
-            trySplit(aux,size);
-            aux->free = false;
-            return aux->data;
-        }
-
     }
 
-    toRet = (block*)sbrk(sizeof(block) + size);
+    return aux;
+}
+
+bolck* createNewBlock(size_t size){
+    block* toRet = (block*)sbrk(BLOCK_SIZE + size);
     DEBUGGING_MESSAGE("No se encontró bloque libre, se creó un bloque en la dirección: %p \n",(void*)toRet);
 
-    if(toRet==(block*)-1){
-        return NULL;
-    }
     if(first == NULL){
         first = toRet;
         last = toRet;
@@ -130,8 +116,33 @@ void* mi_malloc(size_t s){
         toRet->prev = last;
     } 
     last = toRet;
+    return toRet;
+}
+
+void* mi_malloc(size_t s){
+    size_t size = align_size(s);
+    block* toRet = NULL;
+    DEBUGGING_MESSAGE("Solicitado %li \n",size);
+
+    if(first != NULL){
+
+        block* aux = lookForFreeBlock(size);
+        DEBUGGING_MESSAGE("LOOK FOR BLOCK DEVOLVIO: %p\n",aux);
+        if(aux != NULL){
+
+            DEBUGGING_MESSAGE("Se encontró bloque libre, dirección: %p \n",(void*)aux);
+            trySplit(aux,size);
+            aux->free = false;
+            return aux->data;
+        }
+
+    }
+
+    toRet = createNewBlock(size);
     
-    
+    if(toRet==(block*)-1){
+        return NULL;
+    }
     return toRet->data;
 
 }

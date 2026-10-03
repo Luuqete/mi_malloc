@@ -19,6 +19,8 @@ void* mi_malloc(size_t size);
 
 void mi_free(void* pointer);
 
+size_t align_size(size_t size);
+
 extern block* first;
 extern block* last;
 

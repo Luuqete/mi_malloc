@@ -8,20 +8,22 @@ typedef struct {
     int v2;
 } testeo;
 
+void showBlock2(block* data){
+    if(data != NULL){
+        printf("size: %li \n",data->size);
+        printf("free: %i \n",data->free);
+        printf("nextNull: %i \n",data->next == NULL);
+        printf("path %p \n",(void*)data);
+    } else {
+        printf("NULL \n");
+    }
+}
+
 /*int main(){
 
-    testeo* uno = mi_malloc(sizeof(testeo));
-    testeo* dos = mi_malloc(sizeof(testeo));
-    mi_free(uno);
-    mi_free(dos);
-    uno = mi_malloc(sizeof(testeo));
+    void* a = mi_malloc(4096);
+    block* ba = (block*)a-1;
 
-    for(int i = 50; i>0;i--){
-        void* p = mi_malloc(i);
-        if(i%2==0){
-            mi_free(p);
-        }
-    }
-
+    showBlock2(ba);
     return 0;
 }*/
