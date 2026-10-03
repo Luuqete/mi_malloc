@@ -236,9 +236,9 @@ static void test_size_selection(void)
      * El allocator deberia poder reutilizar un bloque
      * suficientemente grande.
      */
-    char *new_block = mi_malloc(10);
+    char *new_Block = mi_malloc(10);
 
-    ASSERT(new_block != NULL, "allocation despues de liberar");
+    ASSERT(new_Block != NULL, "allocation despues de liberar");
 
     /*
      * Este test es deliberadamente sencillo.
@@ -246,10 +246,10 @@ static void test_size_selection(void)
      * Si tu algoritmo es first-fit, deberia reutilizar
      * el primer bloque libre compatible.
      */
-    ASSERT(new_block == small || new_block == large,
+    ASSERT(new_Block == small || new_Block == large,
            "se reutiliza algun bloque libre compatible");
 
-    mi_free(new_block);
+    mi_free(new_Block);
 }
 
 
@@ -369,6 +369,7 @@ static void test_fragmentation_pattern(void)
  * Main
  * ============================================================ */
 
+/*
 int main(void)
 {
     printf("\n");
@@ -401,3 +402,4 @@ int main(void)
     printf("\nHAY TESTS FALLIDOS\n");
     return 1;
 }
+*/

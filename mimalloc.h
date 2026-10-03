@@ -3,25 +3,31 @@
 #define MIN_SIZE 16
 #include <stdalign.h>
 #include <stddef.h>
-
-#define ALIGNMENT alignof(max_align_t)
 #include <stdbool.h>
+#include <sys/mman.h>
+#define ALIGNMENT alignof(max_align_t)
+#define BLOCK_SIZE sizeof(Block)
+#define MAX_SBRK_SIZE 512
 
-typedef struct blockData{
+typedef struct BlockData{
     size_t size;
     bool free;
-    void* data;
-    struct blockData* next;
-    struct blockData* prev;
-} block;
+    bool isSbrkBlock;
+    struct BlockData* next;
+    struct BlockData* prev;
+} Block;
 
 void* mi_malloc(size_t size);
 
 void mi_free(void* pointer);
 
+void cleanDebug();
+
 size_t align_size(size_t size);
 
-extern block* first;
-extern block* last;
+extern Block* sbrkFirst;
+extern Block* sbrkLast;
+extern Block* mmapFirst;
+extern Block* mmapLast;
 
 #endif

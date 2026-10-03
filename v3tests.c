@@ -24,9 +24,9 @@ unsigned short tests_failed = 0;
  * ============================================================
  */
 
-void test_collapse_two_blocks(void)
+void test_collapse_two_Blocks(void)
 {
-    printf("\n--- test_collapse_two_blocks ---\n");
+    printf("\n--- test_collapse_two_Blocks ---\n");
 
     size_t sz_a = align_size(100);
     size_t sz_b = align_size(100);
@@ -34,20 +34,20 @@ void test_collapse_two_blocks(void)
     void *a = mi_malloc(100);
     void *b = mi_malloc(100);
 
-    block *blockA = (block *)a - 1;
+    Block *BlockA = (Block *)a - 1;
 
     mi_free(a);
     mi_free(b);
 
-    ASSERT(blockA->free,
+    ASSERT(BlockA->free,
            "El bloque fusionado queda libre");
 
     // NOTA: Si este es el primer test de la suite, prev/next pueden ser NULL.
     // Si vino de otro test, conservará su vecino anterior en la lista.
-    ASSERT(blockA->next == NULL,
+    ASSERT(BlockA->next == NULL,
            "El bloque fusionado no tiene next");
 
-    ASSERT(blockA->size == sz_a + sizeof(block) + sz_b,
+    ASSERT(BlockA->size == sz_a + sizeof(Block) + sz_b,
            "El tamaño del bloque fusionado es correcto");
 }
 
@@ -64,25 +64,25 @@ void test_collapse_next(void)
     void *b = mi_malloc(200);
     void *c = mi_malloc(300);
 
-    block *blockA = (block *)a - 1;
-    block *blockB = (block *)b - 1;
+    Block *BlockA = (Block *)a - 1;
+    Block *BlockB = (Block *)b - 1;
 
     mi_free(b);
     mi_free(c);
 
-    ASSERT(blockB->free,
+    ASSERT(BlockB->free,
            "B+C queda libre");
 
-    ASSERT(blockB->next == NULL,
+    ASSERT(BlockB->next == NULL,
            "B+C es el último bloque");
 
-    ASSERT(blockB->prev == blockA,
+    ASSERT(BlockB->prev == BlockA,
            "B+C conserva a A como prev");
 
-    ASSERT(blockA->next == blockB,
+    ASSERT(BlockA->next == BlockB,
            "A apunta al bloque B+C");
 
-    ASSERT(blockB->size == sz_b + sizeof(block) + sz_c,
+    ASSERT(BlockB->size == sz_b + sizeof(Block) + sz_c,
            "B+C tiene el tamaño correcto");
 
     // Limpiamos 'a' para dejar la lista en un único bloque contiguo
@@ -100,30 +100,30 @@ void test_collapse_previous(void)
     void *b = mi_malloc(200);
     void *c = mi_malloc(300);
 
-    block *blockA = (block *)a - 1;
-    block *blockC = (block *)c - 1;
+    Block *BlockA = (Block *)a - 1;
+    Block *BlockC = (Block *)c - 1;
 
     mi_free(a);
     mi_free(b);
 
-    ASSERT(blockA->free,
+    ASSERT(BlockA->free,
            "A+B queda libre");
 
-    ASSERT(blockA->next == blockC,
+    ASSERT(BlockA->next == BlockC,
            "A+B apunta a C");
 
-    ASSERT(blockC->prev == blockA,
+    ASSERT(BlockC->prev == BlockA,
            "C apunta a A+B mediante prev");
 
-    ASSERT(blockA->size == sz_a + sizeof(block) + sz_b,
+    ASSERT(BlockA->size == sz_a + sizeof(Block) + sz_b,
            "A+B tiene el tamaño correcto");
 
     mi_free(c);
 }
 
-void test_collapse_three_blocks(void)
+void test_collapse_three_Blocks(void)
 {
-    printf("\n--- test_collapse_three_blocks ---\n");
+    printf("\n--- test_collapse_three_Blocks ---\n");
 
     size_t sz_a = align_size(100);
     size_t sz_b = align_size(200);
@@ -133,25 +133,25 @@ void test_collapse_three_blocks(void)
     void *b = mi_malloc(200);
     void *c = mi_malloc(300);
 
-    block *blockA = (block *)a - 1;
+    Block *BlockA = (Block *)a - 1;
 
     mi_free(a);
     mi_free(b);
     mi_free(c);
 
-    ASSERT(blockA->free,
+    ASSERT(BlockA->free,
            "El bloque final queda libre");
 
-    ASSERT(blockA->next == NULL,
+    ASSERT(BlockA->next == NULL,
            "El bloque final no tiene next");
 
-    ASSERT(blockA->size == sz_a + sizeof(block) + sz_b + sizeof(block) + sz_c,
-           "El tamaño final es correcto con struct block y alineación");
+    ASSERT(BlockA->size == sz_a + sizeof(Block) + sz_b + sizeof(Block) + sz_c,
+           "El tamaño final es correcto con struct Block y alineación");
 }
 
-void test_no_collapse_through_allocated_block(void)
+void test_no_collapse_through_allocated_Block(void)
 {
-    printf("\n--- test_no_collapse_through_allocated_block ---\n");
+    printf("\n--- test_no_collapse_through_allocated_Block ---\n");
 
     size_t sz_a = align_size(100);
     size_t sz_c = align_size(300);
@@ -160,32 +160,32 @@ void test_no_collapse_through_allocated_block(void)
     void *b = mi_malloc(200);
     void *c = mi_malloc(300);
 
-    block *blockA = (block *)a - 1;
-    block *blockB = (block *)b - 1;
-    block *blockC = (block *)c - 1;
+    Block *BlockA = (Block *)a - 1;
+    Block *BlockB = (Block *)b - 1;
+    Block *BlockC = (Block *)c - 1;
 
     mi_free(a);
     mi_free(c);
 
-    ASSERT(blockA->free,
+    ASSERT(BlockA->free,
            "A está libre");
 
-    ASSERT(!blockB->free,
+    ASSERT(!BlockB->free,
            "B sigue ocupado");
 
-    ASSERT(blockC->free,
+    ASSERT(BlockC->free,
            "C está libre");
 
-    ASSERT(blockA->next == blockB,
+    ASSERT(BlockA->next == BlockB,
            "A sigue conectado con B");
 
-    ASSERT(blockB->next == blockC,
+    ASSERT(BlockB->next == BlockC,
            "B sigue conectado con C");
 
-    ASSERT(blockA->size == sz_a,
+    ASSERT(BlockA->size == sz_a,
            "A no fue fusionado incorrectamente");
 
-    ASSERT(blockC->size == sz_c,
+    ASSERT(BlockC->size == sz_c,
            "C no fue fusionado incorrectamente");
 
     mi_free(b);
@@ -197,22 +197,22 @@ void test_no_collapse_through_allocated_block(void)
  * ============================================================
  */
 
-void test_split_block(void)
+void test_split_Block(void)
 {
-    printf("\n--- test_split_block ---\n");
+    printf("\n--- test_split_Block ---\n");
 
     // Para forzar un split limpio sin colisionar con bloques viejos, 
     // pedimos un bloque grande
     void *original = mi_malloc(2000);
-    block *originalBlock = (block *)original - 1;
+    Block *originalBlock = (Block *)original - 1;
 
     mi_free(original);
 
     // Reutiliza e infecta el bloque de 2000 dividiéndolo
     void *small = mi_malloc(100);
 
-    block *smallBlock = (block *)small - 1;
-    block *remainingBlock = smallBlock->next;
+    Block *smallBlock = (Block *)small - 1;
+    Block *remainingBlock = smallBlock->next;
 
     ASSERT(smallBlock == originalBlock,
            "Se reutiliza el bloque libre original");
@@ -246,11 +246,11 @@ void test_split_and_reuse(void)
     mi_free(large);
 
     void *small = mi_malloc(100);
-    block *smallBlock = (block *)small - 1;
-    block *remainingBlock = smallBlock->next;
+    Block *smallBlock = (Block *)small - 1;
+    Block *remainingBlock = smallBlock->next;
 
     void *another = mi_malloc(100);
-    block *anotherBlock = (block *)another - 1;
+    Block *anotherBlock = (Block *)another - 1;
 
     ASSERT(remainingBlock != NULL,
            "Existe espacio sobrante");
@@ -276,13 +276,13 @@ void test_split_then_collapse(void)
     printf("\n--- test_split_then_collapse ---\n");
 
     void *large = mi_malloc(2000);
-    block *largeBlock = (block *)large - 1;
+    Block *largeBlock = (Block *)large - 1;
     size_t size_before_split = largeBlock->size;
 
     mi_free(large);
 
     void *small = mi_malloc(100);
-    block *smallBlock = (block *)small - 1;
+    Block *smallBlock = (Block *)small - 1;
 
     mi_free(small);
 
@@ -301,13 +301,13 @@ void test_split_then_collapse(void)
 
 /*int main(void)
 {
-    test_collapse_two_blocks();
+    test_collapse_two_Blocks();
     test_collapse_next();
     test_collapse_previous();
-    test_collapse_three_blocks();
-    test_no_collapse_through_allocated_block();
+    test_collapse_three_Blocks();
+    test_no_collapse_through_allocated_Block();
 
-    test_split_block();
+    test_split_Block();
     test_split_and_reuse();
 
     test_split_then_collapse();

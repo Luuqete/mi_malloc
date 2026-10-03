@@ -3,7 +3,7 @@
 #include <string.h>
 #include "./mimalloc.h"
 #define DEBUGGIN 0
-#define BLOCK_SIZE sizeof(block)
+
 
 #define DEBUGGING_MESSAGE(...)                                  \
     do {                                                        \
@@ -13,80 +13,83 @@
     } while (0)
 
 
-block* first = NULL;
-block* last = NULL;
+Block* sbrkFirst = NULL;
+Block* sbrkLast = NULL;
+Block* mmapFirst = NULL;
+Block* mmapLast = NULL;
 
 size_t align_size(size_t size) {
     return (size + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
 }
 
-void showBlock(block* data){
+void showBlock(Block* data){
     if(data != NULL){
         DEBUGGING_MESSAGE("size: %li \n",data->size);
         DEBUGGING_MESSAGE("free: %i \n",data->free);
+        DEBUGGING_MESSAGE("isSbrkBlock %i\n",data->isSbrkBlock);
         DEBUGGING_MESSAGE("nextNull: %i \n",data->next == NULL);
+        DEBUGGING_MESSAGE("prevNull: %i \n",data->prev == NULL);
         DEBUGGING_MESSAGE("path %p \n",(void*)data);
     } else {
         DEBUGGING_MESSAGE("NULL \n");
     }
 }
 
-void try_collapse(block* blockData){
-    if(blockData == NULL){
+void try_collapse(Block* BlockData){
+    if(BlockData == NULL){
         return;
     }
-    block* next = blockData->next;
+    Block* next = BlockData->next;
     DEBUGGING_MESSAGE("CHECK COLLAPSE\n");
-    if(((blockData->free && next != NULL && next->free))){
+    if(((BlockData->free && next != NULL && next->free))){
         DEBUGGING_MESSAGE("COLLAPSE\n");
-        blockData->size += BLOCK_SIZE + next->size;
-        blockData->next = next->next;
+        BlockData->size += BLOCK_SIZE + next->size;
+        BlockData->next = next->next;
         if(next->next != NULL){
-            next->next->prev = blockData;
+            next->next->prev = BlockData;
         }
-        if(next == last){
-            last = blockData;
+        if(next == sbrkLast){
+            sbrkLast = BlockData;
         }
     } 
     
-    if(blockData->prev != NULL){
+    if(BlockData->prev != NULL){
         DEBUGGING_MESSAGE("LET'S COLLAPSE PREV\n");
-        try_collapse(blockData->prev);
+        try_collapse(BlockData->prev);
     }
     DEBUGGING_MESSAGE("AFTER TRY COLLAPSE\n");
-    showBlock(blockData);
+    showBlock(BlockData);
 }
 
-void trySplit(block* blockData, size_t sizeMin){
+void trySplit(Block* BlockData, size_t sizeMin){
     DEBUGGING_MESSAGE("CHECK SPLIT\n");
-    if(blockData->size >= sizeMin + BLOCK_SIZE + MIN_SIZE){
+    if(BlockData->size >= sizeMin + BLOCK_SIZE + MIN_SIZE){
         DEBUGGING_MESSAGE("LET'S SPLIT\n");
-        block* aux =  (block*)((char*)blockData + BLOCK_SIZE + sizeMin);
-        aux->size = blockData->size - BLOCK_SIZE - sizeMin;
+        Block* aux =  (Block*)((char*)BlockData + BLOCK_SIZE + sizeMin);
+        aux->size = BlockData->size - BLOCK_SIZE - sizeMin;
         aux->free = true;
-        aux->next = blockData->next;
-        aux->prev = blockData;
-        aux->data = (void*)(aux + 1);
-        blockData->next = aux;
+        aux->next = BlockData->next;
+        aux->prev = BlockData;
+        BlockData->next = aux;
         if(aux->next != NULL){
             aux->next->prev = aux;
         }
 
-        if(blockData == last){
-            last = aux;
+        if(BlockData == sbrkLast){
+            sbrkLast = aux;
         }
-        blockData->size = sizeMin;
-        blockData->next = aux;
-        DEBUGGING_MESSAGE("AFTER SPLIT BLOCKDATA\n");
-        showBlock(blockData);
+        BlockData->size = sizeMin;
+        BlockData->next = aux;
+        DEBUGGING_MESSAGE("AFTER SPLIT BlockDATA\n");
+        showBlock(BlockData);
         DEBUGGING_MESSAGE("AFTER SPLIT AUX\n");
         showBlock(aux);
     }
 }
 
-block* lookForFreeBlock(size_t size){
+Block* lookForFreeBlock(size_t size){
     DEBUGGING_MESSAGE("Comienza la busqueda de un bloque libre\n");
-    block* aux = first;
+    Block* aux = sbrkFirst;
     DEBUGGING_MESSAGE("bloque candidato\n");
     showBlock(aux);
     while( aux != NULL && !(aux->free == true && aux->size >= size)){
@@ -98,61 +101,138 @@ block* lookForFreeBlock(size_t size){
     return aux;
 }
 
-bolck* createNewBlock(size_t size){
-    block* toRet = (block*)sbrk(BLOCK_SIZE + size);
+void setUpBlock(Block* block, size_t size){
+    block->size = size;
+    block->free = false;
+    block->next = NULL;
+    block->prev = NULL;
+}
+
+Block* createNewSbrkBlock(size_t size){
+    Block* toRet = (Block*)(sbrk(BLOCK_SIZE + size));
     DEBUGGING_MESSAGE("No se encontró bloque libre, se creó un bloque en la dirección: %p \n",(void*)toRet);
 
-    if(first == NULL){
-        first = toRet;
-        last = toRet;
+    if(toRet == (Block*)-1){
+        return (Block*)-1;
     }
-    toRet->size = size;
-    toRet->free = false;
-    toRet->data = toRet + 1;
-    toRet->next = NULL;
-    toRet->prev = NULL;
-    if(last != toRet){
-        last->next = toRet;
-        toRet->prev = last;
+
+    if(sbrkFirst == NULL){
+        sbrkFirst = toRet;
+        sbrkLast = toRet;
+    }
+
+    setUpBlock(toRet,size);
+
+    if(sbrkLast != toRet){
+        sbrkLast->next = toRet;
+        toRet->prev = sbrkLast;
     } 
-    last = toRet;
+    toRet->isSbrkBlock = true;
+    sbrkLast = toRet;
     return toRet;
 }
 
-void* mi_malloc(size_t s){
-    size_t size = align_size(s);
-    block* toRet = NULL;
+void* sbrkMalloc(size_t size){
+    Block* toRet = NULL;
     DEBUGGING_MESSAGE("Solicitado %li \n",size);
 
-    if(first != NULL){
+    if(sbrkFirst != NULL){
 
-        block* aux = lookForFreeBlock(size);
-        DEBUGGING_MESSAGE("LOOK FOR BLOCK DEVOLVIO: %p\n",aux);
+        Block* aux = lookForFreeBlock(size);
+        DEBUGGING_MESSAGE("LOOK FOR Block DEVOLVIO: %p\n",aux);
         if(aux != NULL){
 
             DEBUGGING_MESSAGE("Se encontró bloque libre, dirección: %p \n",(void*)aux);
             trySplit(aux,size);
             aux->free = false;
-            return aux->data;
+            return (void*)(aux + 1);
         }
 
     }
 
-    toRet = createNewBlock(size);
+    toRet = createNewSbrkBlock(size);
     
-    if(toRet==(block*)-1){
+    if(toRet==(Block*)-1){
         return NULL;
     }
-    return toRet->data;
+    return (void*)(toRet + 1);
+}
+
+void* mmapMalloc(size_t size){
+    Block* toRet = (Block*)mmap(NULL, BLOCK_SIZE + size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if(toRet == MAP_FAILED){
+        return NULL;
+    }
+
+    setUpBlock(toRet,size);
+    toRet->isSbrkBlock = false;
+
+    if(mmapFirst == NULL){
+        mmapFirst = toRet;
+        mmapLast = toRet;
+    }
+
+    if(mmapLast != toRet){
+        mmapLast->next = toRet;
+        toRet->prev = mmapLast;
+    } 
+    
+    mmapLast = toRet;
+    DEBUGGING_MESSAGE("MMAP BLOCK CREATED AT %p\n",toRet);
+    return (void*)(toRet + 1);
 
 }
 
+void* mi_malloc(size_t s){
+    size_t size = align_size(s);
+    if(size <= MAX_SBRK_SIZE){
+        DEBUGGING_MESSAGE("WE'LL USE A SBRK BLOCK\n");
+        return sbrkMalloc(size);
+    }
+    DEBUGGING_MESSAGE("WE'LL USE A MMAP BLOCK");
+    return mmapMalloc(size);
+    
+
+}
+
+void mmapFree(Block* block){
+    if (block->prev != NULL) {
+        block->prev->next = block->next;
+    } else {
+        mmapFirst = block->next;
+    }
+
+    // 2. Ajustar el vecino siguiente (o la cola si era el último)
+    if (block->next != NULL) {
+        block->next->prev = block->prev;
+    } else {
+        mmapLast = block->prev;
+    }
+
+    munmap(block, BLOCK_SIZE +  block->size);
+    DEBUGGING_MESSAGE("MMAP BLOCK FREE\n");
+}
+
 void mi_free(void* dataPointer){
-    block* blockData = (block*)dataPointer - 1;
-    blockData->free = true;
-    DEBUGGING_MESSAGE("after free\n");
-    DEBUGGING_MESSAGE("\n");
-    showBlock(blockData);
-    DEBUGGING_MESSAGE("\n");
-    try_collapse(blockData);
+    Block* block = (Block*)dataPointer - 1;
+    if(block->isSbrkBlock){
+         block->free = true;
+         DEBUGGING_MESSAGE("after free\n");
+        DEBUGGING_MESSAGE("\n");
+        showBlock(block);
+        DEBUGGING_MESSAGE("\n");
+        try_collapse(block);
+    }else{ 
+        mmapFree(block);
+    }
+    
+}
+
+//DEBUG METHODS
+
+void cleanDebug(){
+    mmapFirst = NULL;
+    mmapLast = NULL;
+    sbrkFirst = NULL;
+    sbrkLast = NULL;
 }
