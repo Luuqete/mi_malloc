@@ -1,8 +1,9 @@
 #include <unistd.h>
 #include <stdio.h> 
+#include <stdlib.h>
 #include <string.h>
 #include "./mimalloc.h"
-#define DEBUGGIN 0
+#define DEBUGGIN 1
 
 
 #define DEBUGGING_MESSAGE(...)                                  \
@@ -17,7 +18,8 @@ Block* sbrkFirst = NULL;
 Block* sbrkLast = NULL;
 Block* mmapFirst = NULL;
 Block* mmapLast = NULL;
-
+pthread_mutex_t sbrkMutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t mmapMutex = PTHREAD_MUTEX_INITIALIZER;
 size_t align_size(size_t size) {
     return (size + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
 }
@@ -35,30 +37,34 @@ void showBlock(Block* data){
     }
 }
 
-void try_collapse(Block* BlockData){
-    if(BlockData == NULL){
+void collapse(Block* blockData, Block* next){
+	DEBUGGING_MESSAGE("COLLAPSE\n");
+	blockData->size += BLOCK_SIZE + next->size;
+	blockData->next = next->next;
+	if(next->next != NULL){
+		next->next->prev = blockData;
+	}
+	if(next == sbrkLast){
+		sbrkLast = blockData;
+	}
+}
+
+void try_collapse(Block* blockData){
+    if(blockData == NULL){
         return;
     }
-    Block* next = BlockData->next;
+    Block* next = blockData->next;
     DEBUGGING_MESSAGE("CHECK COLLAPSE\n");
-    if(((BlockData->free && next != NULL && next->free))){
-        DEBUGGING_MESSAGE("COLLAPSE\n");
-        BlockData->size += BLOCK_SIZE + next->size;
-        BlockData->next = next->next;
-        if(next->next != NULL){
-            next->next->prev = BlockData;
-        }
-        if(next == sbrkLast){
-            sbrkLast = BlockData;
-        }
+    if(((blockData->free && next != NULL && next->free))){
+        collapse(blockData,next);
     } 
     
-    if(BlockData->prev != NULL){
+    if(blockData->prev != NULL && blockData->prev->free){
         DEBUGGING_MESSAGE("LET'S COLLAPSE PREV\n");
-        try_collapse(BlockData->prev);
+        collapse(blockData->prev,blockData);
     }
     DEBUGGING_MESSAGE("AFTER TRY COLLAPSE\n");
-    showBlock(BlockData);
+    showBlock(blockData);
 }
 
 void trySplit(Block* BlockData, size_t sizeMin){
@@ -133,8 +139,9 @@ Block* createNewSbrkBlock(size_t size){
 }
 
 void* sbrkMalloc(size_t size){
+	DEBUGGING_MESSAGE("SBRK MUTEX LOCKED\n");
+	pthread_mutex_lock(&sbrkMutex);
     Block* toRet = NULL;
-    DEBUGGING_MESSAGE("Solicitado %li \n",size);
 
     if(sbrkFirst != NULL){
 
@@ -145,6 +152,8 @@ void* sbrkMalloc(size_t size){
             DEBUGGING_MESSAGE("Se encontró bloque libre, dirección: %p \n",(void*)aux);
             trySplit(aux,size);
             aux->free = false;
+            DEBUGGING_MESSAGE("SBRK MUTEX UNLOCKED\n");
+			pthread_mutex_unlock(&sbrkMutex);
             return (void*)(aux + 1);
         }
 
@@ -155,11 +164,19 @@ void* sbrkMalloc(size_t size){
     if(toRet==(Block*)-1){
         return NULL;
     }
+    DEBUGGING_MESSAGE("SBRK MUTEX UNLOCKED\n");
+    pthread_mutex_unlock(&sbrkMutex);
     return (void*)(toRet + 1);
 }
 
 void* mmapMalloc(size_t size){
-    Block* toRet = (Block*)mmap(NULL, BLOCK_SIZE + size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	DEBUGGING_MESSAGE("MMAP MUTEX LOCKED\n");
+	pthread_mutex_lock(&mmapMutex);
+    Block* toRet = (Block*)mmap(
+    NULL, BLOCK_SIZE + size, 
+    PROT_READ | PROT_WRITE, 
+    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    
     if(toRet == MAP_FAILED){
         return NULL;
     }
@@ -179,12 +196,16 @@ void* mmapMalloc(size_t size){
     
     mmapLast = toRet;
     DEBUGGING_MESSAGE("MMAP BLOCK CREATED AT %p\n",toRet);
+    DEBUGGING_MESSAGE("MMAP MUTEX UNLOCKED\n");
+    pthread_mutex_unlock(&mmapMutex);
     return (void*)(toRet + 1);
 
 }
 
 void* mi_malloc(size_t s){
+	DEBUGGING_MESSAGE("MALLOC CALLED\n");
     size_t size = align_size(s);
+    DEBUGGING_MESSAGE("SOLICITADO %li \n",size);
     if(size <= MAX_SBRK_SIZE){
         DEBUGGING_MESSAGE("WE'LL USE A SBRK BLOCK\n");
         return sbrkMalloc(size);
@@ -196,13 +217,14 @@ void* mi_malloc(size_t s){
 }
 
 void mmapFree(Block* block){
+	DEBUGGING_MESSAGE("MMAP MUTEX LOCKED\n");
+	pthread_mutex_lock(&mmapMutex);
     if (block->prev != NULL) {
         block->prev->next = block->next;
     } else {
         mmapFirst = block->next;
     }
 
-    // 2. Ajustar el vecino siguiente (o la cola si era el último)
     if (block->next != NULL) {
         block->next->prev = block->prev;
     } else {
@@ -211,17 +233,31 @@ void mmapFree(Block* block){
 
     munmap(block, BLOCK_SIZE +  block->size);
     DEBUGGING_MESSAGE("MMAP BLOCK FREE\n");
+    DEBUGGING_MESSAGE("MMAP MUTEX UNLOCKED\n");
+    pthread_mutex_unlock(&mmapMutex);
+}
+
+void sbrkFree(Block* block){
+	DEBUGGING_MESSAGE("SBRK MUTEX LOCKED\n");
+	pthread_mutex_lock(&sbrkMutex);
+	if(block->free){
+		abort(); //Double free
+	}
+	block->free = true;
+	DEBUGGING_MESSAGE("after free\n");
+	DEBUGGING_MESSAGE("\n");
+	showBlock(block);
+	DEBUGGING_MESSAGE("\n");
+	try_collapse(block);
+	DEBUGGING_MESSAGE("SBRK MUTEX UNLOCKED\n");
+	pthread_mutex_unlock(&sbrkMutex);
 }
 
 void mi_free(void* dataPointer){
+	DEBUGGING_MESSAGE("FREE CALLED\n");
     Block* block = (Block*)dataPointer - 1;
     if(block->isSbrkBlock){
-         block->free = true;
-         DEBUGGING_MESSAGE("after free\n");
-        DEBUGGING_MESSAGE("\n");
-        showBlock(block);
-        DEBUGGING_MESSAGE("\n");
-        try_collapse(block);
+         sbrkFree(block);
     }else{ 
         mmapFree(block);
     }

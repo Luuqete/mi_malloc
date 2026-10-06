@@ -1,7 +1,0 @@
-/usr/bin/ld: /tmp/ccn3qw0q.o: en la función `test_split_and_reuse':
-v4tests.c:(.text+0x555): definiciones múltiples de `test_split_and_reuse'; /tmp/cc9g25BJ.o:v3tests.c:(.text+0x1017): primero se definió aquí
-/usr/bin/ld: /tmp/ccn3qw0q.o: en la función `test_collapse_next':
-v4tests.c:(.text+0x74a): definiciones múltiples de `test_collapse_next'; /tmp/cc9g25BJ.o:v3tests.c:(.text+0x1cd): primero se definió aquí
-/usr/bin/ld: /tmp/ccn3qw0q.o: en la función `test_collapse_previous':
-v4tests.c:(.text+0x8be): definiciones múltiples de `test_collapse_previous'; /tmp/cc9g25BJ.o:v3tests.c:(.text+0x49c): primero se definió aquí
-collect2: error: ld devolvió el estado de salida 1

@@ -369,7 +369,7 @@ static void test_fragmentation_pattern(void)
  * Main
  * ============================================================ */
 
-/*
+
 int main(void)
 {
     printf("\n");
@@ -402,4 +402,3 @@ int main(void)
     printf("\nHAY TESTS FALLIDOS\n");
     return 1;
 }
-*/

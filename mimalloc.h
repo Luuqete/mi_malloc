@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <sys/mman.h>
+#include <pthread.h>
 #define ALIGNMENT alignof(max_align_t)
 #define BLOCK_SIZE sizeof(Block)
 #define MAX_SBRK_SIZE 512
@@ -29,5 +30,7 @@ extern Block* sbrkFirst;
 extern Block* sbrkLast;
 extern Block* mmapFirst;
 extern Block* mmapLast;
+extern pthread_mutex_t sbrkMutex;
+extern pthread_mutex_t mmapMutex;
 
 #endif

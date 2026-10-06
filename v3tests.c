@@ -299,7 +299,7 @@ void test_split_then_collapse(void)
  * ============================================================
  */
 
-/*int main(void)
+int main(void)
 {
     test_collapse_two_Blocks();
     test_collapse_next();
@@ -318,4 +318,4 @@ void test_split_then_collapse(void)
     printf("=================================\n");
 
     return tests_failed != 0;
-}*/
+}
