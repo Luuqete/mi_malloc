@@ -7,8 +7,8 @@
 
 #include "./mimalloc.h"
 
-#define THREADS 16
-#define ITERATIONS 100
+#define THREADS 32
+#define ITERATIONS 150
 
 #define SMALL_ALLOCATION 32
 #define MEDIUM_ALLOCATION 256
@@ -511,7 +511,7 @@ bool test_list_integrity(void)
     /*
      * sbrk list
      */
-    Block *current = sbrkFirst;
+    Block *current = smallMediumFirst;
     Block *previous = NULL;
 
     while (current != NULL) {
@@ -520,7 +520,7 @@ bool test_list_integrity(void)
             TEST_FAIL("invalid prev pointer in sbrk list");
         }
 
-        if (!current->isSbrkBlock) {
+        if (!current->isSmallMediumBlock) {
             TEST_FAIL("non-sbrk block in sbrk list");
         }
 
@@ -528,7 +528,7 @@ bool test_list_integrity(void)
         current = current->next;
     }
 
-    if (previous != sbrkLast) {
+    if (previous != smallMediumLast) {
         TEST_FAIL("invalid sbrkLast");
     }
 
@@ -536,7 +536,7 @@ bool test_list_integrity(void)
     /*
      * mmap list
      */
-    current = mmapFirst;
+    current = largeFirst;
     previous = NULL;
 
     while (current != NULL) {
@@ -545,7 +545,7 @@ bool test_list_integrity(void)
             TEST_FAIL("invalid prev pointer in mmap list");
         }
 
-        if (current->isSbrkBlock) {
+        if (current->isSmallMediumBlock) {
             TEST_FAIL("sbrk block in mmap list");
         }
 
@@ -553,7 +553,7 @@ bool test_list_integrity(void)
         current = current->next;
     }
 
-    if (previous != mmapLast) {
+    if (previous != largeLast) {
         TEST_FAIL("invalid mmapLast");
     }
 

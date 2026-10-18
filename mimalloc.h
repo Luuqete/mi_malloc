@@ -1,19 +1,27 @@
 #ifndef MIMALLOC
 #define MIMALLOC
 #define MIN_SIZE 16
-#include <stdalign.h>
+#include <stdalign.h> //Align
 #include <stddef.h>
 #include <stdbool.h>
 #include <sys/mman.h>
-#include <pthread.h>
+#include <pthread.h> //Mutexes
+#include <stdint.h> //SIZE_MAX
 #define ALIGNMENT alignof(max_align_t)
 #define BLOCK_SIZE sizeof(Block)
-#define MAX_SBRK_SIZE 512
+#define MIN_LARGE_SIZE 512
+#define PAGE_SIZE sysconf(_SC_PAGESIZE)
+#define RELEASE_THRESHOLD (2 * (size_t)PAGE_SIZE)
+
+#ifndef REGION_SIZE
+#define REGION_SIZE (1UL << 30)
+#endif
+
 
 typedef struct BlockData{
     size_t size;
     bool free;
-    bool isSbrkBlock;
+    bool isSmallMediumBlock;
     struct BlockData* next;
     struct BlockData* prev;
 } Block;
@@ -26,11 +34,11 @@ void cleanDebug();
 
 size_t align_size(size_t size);
 
-extern Block* sbrkFirst;
-extern Block* sbrkLast;
-extern Block* mmapFirst;
-extern Block* mmapLast;
-extern pthread_mutex_t sbrkMutex;
-extern pthread_mutex_t mmapMutex;
+extern Block* smallMediumFirst;
+extern Block* smallMediumLast;
+extern Block* largeFirst;
+extern Block* largeLast;
+extern pthread_mutex_t smallMediumMutex;
+extern pthread_mutex_t largeMutex;
 
 #endif
