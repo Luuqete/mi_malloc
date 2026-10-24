@@ -1,0 +1,16 @@
+mimalloc.c:60:11: runtime error: member access within misaligned address 0x7bb48ba00014 for type 'struct Block', which requires 8 byte alignment
+0x7bb48ba00014: note: pointer points here
+  0a 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  13 00 00 00 00 00 00 00  0f 00 00 00 00 00 00 00
+              ^ 
+mimalloc.c:60:18: runtime error: member access within misaligned address 0x7bb48ba00014 for type 'struct Block', which requires 8 byte alignment
+0x7bb48ba00014: note: pointer points here
+  0a 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  13 00 00 00 00 00 00 00  0f 00 00 00 00 00 00 00
+              ^ 
+mimalloc.c:64:21: runtime error: member access within misaligned address 0x7bb48ba00014 for type 'struct Block', which requires 8 byte alignment
+0x7bb48ba00014: note: pointer points here
+  0a 00 00 00 20 00 00 00  00 00 00 00 00 00 00 00  13 00 00 00 00 00 00 00  0f 00 00 00 00 00 00 00
+              ^ 
+mimalloc.c:264:45: runtime error: member access within misaligned address 0x7bb48ba00014 for type 'struct Block', which requires 8 byte alignment
+0x7bb48ba00014: note: pointer points here
+  0a 00 00 00 20 00 00 00  00 00 00 00 00 00 00 00  13 00 00 00 00 00 00 00  0f 00 00 00 00 00 00 00
+              ^ 

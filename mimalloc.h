@@ -20,10 +20,8 @@
 
 typedef struct BlockData{
     size_t size;
-    bool free;
-    bool isSmallMediumBlock;
-    struct BlockData* next;
-    struct BlockData* prev;
+    size_t prev_size; //Only valid if 0x1 bit is 1
+    //struct BlockData* next_free;
 } Block;
 
 void* mi_malloc(size_t size);
