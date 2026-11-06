@@ -13,7 +13,10 @@
 #define is_prev_free(b) ((b->prev_size) & FREE)
 #define block_type(b) ((b-> size) & BLOCK_TYPE)
 //debugign macros
+#ifndef DEBUGGIN
 #define DEBUGGIN 0
+#endif
+
 #define DEBUGGING_MESSAGE(...)                                  \
     do {                                                        \
         if (DEBUGGIN) {                                         \
@@ -24,15 +27,26 @@
 
 Block* smallMediumFirst = NULL;
 Block* smallMediumLast = NULL;
+Block* freeTail = NULL;
 char* sectionBrk = NULL;
 char* sectionFinal = NULL;
 pthread_mutex_t smallMediumMutex = PTHREAD_MUTEX_INITIALIZER;
-pthread_mutex_t largeMutex = PTHREAD_MUTEX_INITIALIZER;
 size_t align_size(size_t size) {
     return (size + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
 }
 
-int freeBLocks = 0;
+void showBlock(Block* data){
+    if(data != NULL){
+        DEBUGGING_MESSAGE("size: %li \n",real_size(data));
+        DEBUGGING_MESSAGE("free: %li \n",is_free(data));
+        DEBUGGING_MESSAGE("isSmallMediumBlock %li\n",block_type(data));
+       // DEBUGGING_MESSAGE("nextNull: %i \n",data->next == NULL);
+       // DEBUGGING_MESSAGE("prevNull: %i \n",data->prev == NULL);
+        DEBUGGING_MESSAGE("path %p \n",(void*)data);
+    } else {
+        DEBUGGING_MESSAGE("NULL \n");
+    }
+}
 
 static inline Block* next_block(Block* blockData){
 	return (Block*)((char*)(blockData + 1) + real_size(blockData));
@@ -42,17 +56,52 @@ static inline Block* prev_block(Block* blockData){
 	return (Block*)((char*)(blockData) - real_prev_size(blockData)) - 1;
 }
 
-void showBlock(Block* data){
-    if(data != NULL){
-        DEBUGGING_MESSAGE("size: %li \n",real_size(data));
-        DEBUGGING_MESSAGE("free: %i \n",is_free(data));
-        DEBUGGING_MESSAGE("isSmallMediumBlock %i\n",block_type(data));
-       // DEBUGGING_MESSAGE("nextNull: %i \n",data->next == NULL);
-       // DEBUGGING_MESSAGE("prevNull: %i \n",data->prev == NULL);
-        DEBUGGING_MESSAGE("path %p \n",(void*)data);
-    } else {
-        DEBUGGING_MESSAGE("NULL \n");
-    }
+static inline Block* next_free_block(Block* blk){
+	FreeBlock* fblk = (FreeBlock*)(blk + 1);
+	return fblk->next_free;
+}
+
+static inline Block* prev_free_block(Block* blk){
+	FreeBlock* fblk = (FreeBlock*)(blk + 1);
+	return fblk->prev_free;
+}
+
+void addToFreeList(Block* blk){
+	if(freeTail == NULL){
+		freeTail = blk;
+		FreeBlock* fb = (FreeBlock*)(blk + 1);
+		fb->next_free = NULL;
+		fb->prev_free = NULL;
+		return;
+	}
+	FreeBlock* fb = (FreeBlock*)(blk + 1);
+	fb->next_free = freeTail;
+	fb->prev_free = NULL;
+	FreeBlock* ffb = (FreeBlock*)(freeTail + 1);
+	ffb->prev_free = blk;
+	freeTail = blk;
+}
+
+void removeOfFreeList(Block* blk){
+	FreeBlock* fblk = (FreeBlock*)(blk + 1);
+	if(blk != freeTail && fblk->prev_free == NULL ){
+		DEBUGGING_MESSAGE("Este bloque rompe la invariante \n");
+		showBlock(blk);
+	}
+	if(fblk->next_free != NULL){
+		Block* nxt= next_free_block(blk);
+		FreeBlock* fnxt = (FreeBlock*)(nxt+1);
+		//((FreeBlock*)(fblk->next_free + 1))->prev_free = fblk->prev_free;
+		fnxt->prev_free = fblk->prev_free;
+	} 
+	if(blk != freeTail  ){
+		//((FreeBlock*)(fblk->prev_free + 1))->next_free = fblk->next_free;
+		Block* prev = prev_free_block(blk);
+		FreeBlock* fprev = (FreeBlock*)(prev+1);
+		fprev->next_free = fblk->next_free;
+	}else{
+		freeTail = fblk->next_free;
+	}
 }
 
 void collapse(Block* blockData, Block* fuse_block){
@@ -66,6 +115,7 @@ void collapse(Block* blockData, Block* fuse_block){
 	if(fuse_block == smallMediumLast){
 		smallMediumLast = blockData;
 	}
+	removeOfFreeList(fuse_block);
 }
 
 Block* try_collapse(Block* blockData){
@@ -96,7 +146,7 @@ Block* try_collapse(Block* blockData){
 
 void trySplit(Block* BlockData, size_t sizeMin){
     DEBUGGING_MESSAGE("CHECK SPLIT\n");
-	//Is not necesary use real_size here
+	
     if(real_size(BlockData) >= sizeMin + BLOCK_SIZE + MIN_SIZE){
         DEBUGGING_MESSAGE("LET'S SPLIT\n");
         Block* aux =  (Block*)((char*)(BlockData + 1) + sizeMin);
@@ -117,22 +167,23 @@ void trySplit(Block* BlockData, size_t sizeMin){
         showBlock(BlockData);
         DEBUGGING_MESSAGE("AFTER SPLIT AUX\n");
         showBlock(aux);
+        addToFreeList(aux);
     }
 }
 //TOD use free list blocks when created
 Block* lookForFreeBlock(size_t size){
     DEBUGGING_MESSAGE("Comienza la busqueda de un bloque libre\n");
-    Block* aux = smallMediumFirst;
+    Block* aux = freeTail;
     DEBUGGING_MESSAGE("bloque candidato\n");
     showBlock(aux);
-    //										Here is no necesary real_size
-    while( (char*)aux < sectionBrk && !(is_free(aux) && aux->size > size)){
-        aux = next_block(aux);
+   
+    while( aux != NULL && !(real_size(aux) >= size)){
+        aux = next_free_block(aux);
         DEBUGGING_MESSAGE("bloque candidato\n");
         showBlock(aux);
     }
 
-    return (char*)aux < sectionBrk ? aux : NULL;
+    return aux;
 }
 
 Block* createNewsmallMediumBlock(size_t size){
@@ -145,6 +196,7 @@ Block* createNewsmallMediumBlock(size_t size){
 			aux->prev_size = real_size(smallMediumLast);
 			aux->size = PAGE_SIZE - BLOCK_SIZE + 2 + 1;//+2 cause is a continue block +1 'cause is free 
 			smallMediumLast = aux;
+			addToFreeList(smallMediumLast);
 		}
 		sectionBrk += PAGE_SIZE;
 		
@@ -184,6 +236,7 @@ void* smallMediumMalloc(size_t size){
 		smallMediumFirst->size = PAGE_SIZE - BLOCK_SIZE + 2 + 1;//+2 cause is a continue block, +1 cause is free
 		smallMediumFirst->prev_size = 0;
 		smallMediumLast = smallMediumFirst;
+		addToFreeList(smallMediumFirst);
 	}
     Block* toRet = NULL;
 
@@ -192,18 +245,15 @@ void* smallMediumMalloc(size_t size){
 	if(aux != NULL){
 
 		DEBUGGING_MESSAGE("Se encontró bloque libre, dirección: %p \n",(void*)aux);
-		//if(aux != smallMediumLast){
-			trySplit(aux,size);
-		//} else {
-			//aux = createNewsmallMediumBlock(size);
-		//}
-		
+		trySplit(aux,size);
+
 		aux->size--;//Last bit from 1 to 0
 		Block* next = next_block(aux);
 		if((char*)next < sectionBrk){
 			next->prev_size--;
 		}
 		DEBUGGING_MESSAGE("smallMedium MUTEX UNLOCKED\n");
+		removeOfFreeList(aux);
 		pthread_mutex_unlock(&smallMediumMutex);
 		return (void*)(aux+1);
 	}
@@ -219,6 +269,10 @@ void* smallMediumMalloc(size_t size){
 			next->prev_size--;
 	}
     
+    DEBUGGING_MESSAGE("toRet devuelto\n");
+    DEBUGGING_MESSAGE("Es first %i, last %i tail %i \n",toRet==smallMediumFirst,toRet==smallMediumLast,toRet==freeTail);
+    showBlock(toRet);
+    removeOfFreeList(toRet);
     DEBUGGING_MESSAGE("smallMedium MUTEX UNLOCKED\n");
     pthread_mutex_unlock(&smallMediumMutex);
     return (void*)(toRet+1);
@@ -267,10 +321,12 @@ void largeFree(Block* block){
 
 void releasePages(Block* b){
     uintptr_t pg    = (uintptr_t)PAGE_SIZE;
-    uintptr_t start = ((uintptr_t)(b + 1) + pg - 1) & ~(pg - 1);   // sube: no toca la pagina del header propio
+    uintptr_t start = ((uintptr_t)(b + 1) + sizeof(FreeBlock) + pg - 1) & ~(pg - 1);   // sube: no toca la pagina del header propio
     uintptr_t end   = ((uintptr_t)(b + 1) + real_size(b)) & ~(pg - 1);  // baja: no toca el header del siguiente
     if(end > start && end - start >= RELEASE_THRESHOLD){
-        madvise((void*)start, end - start, MADV_DONTNEED);
+        if(madvise((void*)start, end - start, MADV_DONTNEED) == -1){
+			DEBUGGING_MESSAGE("[SEE HERE] Error en madvise");
+		}
     }
 }
 
@@ -278,7 +334,7 @@ void smallMediumFree(Block* block){
 	DEBUGGING_MESSAGE("smallMedium MUTEX LOCKED\n");
 	pthread_mutex_lock(&smallMediumMutex);
 	if(is_free(block)){
-		abort(); //Double free
+		abort();
 	}
 	block->size++;
 	Block* next = next_block(block);
@@ -290,6 +346,7 @@ void smallMediumFree(Block* block){
 	DEBUGGING_MESSAGE("\n");
 	showBlock(block);
 	DEBUGGING_MESSAGE("\n");
+	addToFreeList(block);
 	Block* collapsed = try_collapse(block);
 
     releasePages(collapsed);
@@ -317,4 +374,5 @@ void mi_free(void* dataPointer){
 void cleanDebug(){
     smallMediumFirst = NULL;
     smallMediumLast = NULL;
+    freeTail = NULL;
 }

@@ -166,7 +166,8 @@ static void test_reuse(void)
         ASSERT(b == a, "se reutiliza el bloque liberado");
 
         if (b)
-            ASSERT(*b == 123, "el bloque reutilizado conserva la memoria anterior");
+           // ASSERT(*b == 123, "el bloque reutilizado conserva la memoria anterior");
+           //Este test ya no es válido, dado que ahora el payload se usa para guardar los punteros de la lista de bloques libres
 
         mi_free(b);
     }

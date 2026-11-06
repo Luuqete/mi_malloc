@@ -14,7 +14,7 @@
 #define RELEASE_THRESHOLD (2 * (size_t)PAGE_SIZE)
 
 #ifndef REGION_SIZE
-#define REGION_SIZE (1UL << 30)
+#define REGION_SIZE (64UL << 30)
 #endif
 
 
@@ -23,6 +23,11 @@ typedef struct BlockData{
     size_t prev_size; //Only valid if 0x1 bit is 1
     //struct BlockData* next_free;
 } Block;
+
+typedef struct FreeMetadata{
+	Block* next_free;
+	Block* prev_free;
+} FreeBlock;
 
 void* mi_malloc(size_t size);
 
@@ -34,9 +39,7 @@ size_t align_size(size_t size);
 
 extern Block* smallMediumFirst;
 extern Block* smallMediumLast;
-extern Block* largeFirst;
-extern Block* largeLast;
 extern pthread_mutex_t smallMediumMutex;
-extern pthread_mutex_t largeMutex;
+
 
 #endif
