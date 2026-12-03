@@ -1,36 +1,20 @@
 /*
- * v7_unit_tests.c  --  Suite "para romperlo" del allocator v7            [version 2]
- *                      (header de 16 bytes + lista de bloques libres)
+ * v8_unit_tests.c  --  Suite "para romperlo" del allocator v8
+ *                      (bitmap small + header 16B medium + mmap large + fallback)
  *
  * Compilar:
- *   gcc -std=gnu11 -g -O0 -Wall -Wextra -pthread v7_unit_tests.c mimalloc.c -o v7_unit_tests
+ *   gcc -std=gnu11 -g -O0 -Wall -Wextra -pthread v8_unit_tests.c mimalloc.c -o v8_unit_tests
  *   Con una reserva chica (activa el test de agotamiento; los tests que alocan
  *   mucho se saltean solos):
- *   gcc -std=gnu11 -g -O0 -pthread -DREGION_SIZE='(256UL*1024)' v7_unit_tests.c mimalloc.c -o v7_small
+ *   gcc -std=gnu11 -g -O0 -pthread -DREGION_SIZE='(256UL*1024)' v8_unit_tests.c mimalloc.c -o v8_small
  *
  * Usar:
- *   ./v7_unit_tests                 corre todo (cada test en su propio proceso)
- *   ./v7_unit_tests release         solo los tests cuyo nombre contiene "release"
- *   ./v7_unit_tests --list          lista los tests
- *   ./v7_unit_tests --fast          saltea los tests lentos (stress y threads)
- *   ./v7_unit_tests --verbose       no silencia el stdout del allocator (DEBUGGIN)
- *   ./v7_unit_tests --nofork NOMBRE corre UN test en este proceso (para gdb: un CHECK
- *                                   que falla hace abort() y gdb se frena ahi)
- *
- * IMPORTANTE: poner DEBUGGIN en 0 en mimalloc.c. Con 1 el allocator hace printf en
- * cada operacion: los tests de stress se vuelven muy lentos. (El runner manda el
- * stdout de cada test a /dev/null para que no inunde la salida, pero igual cuesta.)
- *
- * Diseño:
- *   - Cada test corre en un proceso hijo: un SIGSEGV, abort() o deadlock no tumba la
- *     suite y cada test arranca con el allocator virgen.
- *   - check_heap() recorre el heap por aritmetica y verifica: alineacion, prev_size,
- *     bits "anterior libre" sincronizados, sin dos libres seguidos, el ultimo bloque
- *     termina en sectionBrk Y la lista de libres contiene EXACTAMENTE los bloques libres
- *     (enlaces consistentes, sin ciclos, sin ocupados adentro, sin libres afuera).
- *   - Los tests asumen: header {size, prev_size} con flags en los bits bajos (bit 0 = libre,
- *     bit 1 = chico/mediano), struct FreeBlock {next_free, prev_free} en el payload de los
- *     libres, "freeTail" = cabeza de la lista, sectionBrk/sectionFinal, MIN_LARGE_SIZE = 512.
+ *   ./v8_unit_tests                 corre todo (cada test en su propio proceso)
+ *   ./v8_unit_tests release         solo los tests cuyo nombre contiene "release"
+ *   ./v8_unit_tests --list          lista los tests
+ *   ./v8_unit_tests --fast          saltea los tests lentos (stress y threads)
+ *   ./v8_unit_tests --verbose       no silencia el stdout del allocator (DEBUGGIN)
+ *   ./v8_unit_tests --nofork NOMBRE corre UN test en este proceso (para gdb)
  */
 
 #define _GNU_SOURCE
@@ -47,38 +31,58 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
-#include "mimalloc.h"
+#include "mimalloc_testing.h"
 
 /* Definidas en mimalloc.c pero no declaradas en el header. */
-extern char  *sectionBrk;
-extern char  *sectionFinal;
-extern Block *freeTail;        /* cabeza de la lista de libres */
+extern uintptr_t sectionBrk;
+extern uintptr_t sectionFinal;
+extern uintptr_t smallSectionStart;
+extern uintptr_t smallSectionEnd;
+extern uint8_t bitmap[BITMAP_SIZE];
+extern pthread_mutex_t smallMutex;
+extern Block *freeHead;
 
-#define SUITE_VERSION 2
-
+#define SUITE_VERSION 8
 #define PG ((size_t)PAGE_SIZE)
+#define SMALL_SLOTS ((size_t)(BITMAP_SIZE * 8))
 
 /* ------------------------------------------------------------------------- */
 /*  Acceso a la metadata (tiene que coincidir con mimalloc.c)                */
 /* ------------------------------------------------------------------------- */
 
 #define T_FREE   0x1
-#define T_SMALL  0x2
+#define T_MEDIUM 0x2
 #define T_FLAGS  0x3
 
-#define blk_size(b)       ((b)->size & ~(size_t)T_FLAGS)
-#define blk_is_free(b)    (((b)->size & T_FREE) != 0)
-#define blk_is_small(b)   (((b)->size & T_SMALL) != 0)
-#define blk_prev_size(b)  ((b)->prev_size & ~(size_t)T_FREE)
-#define blk_prev_free(b)  (((b)->prev_size & T_FREE) != 0)
-#define BLOCK_OF(p)       ((Block *)(p) - 1)
-#define LINKS(b)          ((FreeBlock *)((b) + 1))
+#define blk_size(b)        ((b)->size & ~(size_t)T_FLAGS)
+#define blk_is_free(b)     (((b)->size & T_FREE) != 0)
+#define blk_is_medium(b)   (((b)->size & T_MEDIUM) != 0)
+#define blk_prev_size(b)   ((b)->prev_size & ~(size_t)T_FREE)
+#define blk_prev_free(b)   (((b)->prev_size & T_FREE) != 0)
+#define BLOCK_OF(p)        ((Block *)(p) - 1)
+#define LINKS(b)           ((FreeBlock *)((b) + 1))
 
-static Block *blk_next(Block *b) {                 /* NULL si es el ultimo */
-    char *n = (char *)(b + 1) + blk_size(b);
+static inline bool is_in_small(const void *p) {
+    uintptr_t u = (uintptr_t)p;
+    return smallSectionStart != 0 && u >= smallSectionStart && u < smallSectionEnd;
+}
+
+static inline bool is_in_medium(const void *p) {
+    uintptr_t u = (uintptr_t)p;
+    return mediumFirst != NULL && u >= (uintptr_t)mediumFirst && u < sectionBrk;
+}
+
+static inline size_t payload_capacity(const void *p) {
+    if (is_in_small(p)) return MIN_SIZE;
+    return blk_size(BLOCK_OF(p));
+}
+
+static Block *blk_next(Block *b) {
+    uintptr_t n = (uintptr_t)(b + 1) + blk_size(b);
     return n < sectionBrk ? (Block *)n : NULL;
 }
-static Block *blk_prev(Block *b) {                 /* NULL si es el primero */
+
+static Block *blk_prev(Block *b) {
     size_t ps = blk_prev_size(b);
     return ps == 0 ? NULL : (Block *)((char *)b - ps) - 1;
 }
@@ -97,12 +101,11 @@ static void skip_test(const char *why) {
     _exit(SKIP_EXIT);
 }
 
-/* Tests que alocan mucho: si compilaste con una reserva chica se saltean. */
 #define NEED_REGION(bytes) \
     do { if ((size_t)REGION_SIZE < (size_t)(bytes)) skip_test("necesita una reserva mayor (REGION_SIZE chico)"); } while (0)
 
 static void fail_now(void) {
-    if (g_nofork) abort();        /* en gdb: queda parado aca, con el backtrace */
+    if (g_nofork) abort();
     _exit(1);
 }
 
@@ -130,7 +133,7 @@ static void fail_now(void) {
 /*  Utilidades                                                               */
 /* ------------------------------------------------------------------------- */
 
-static uint64_t rng_next(uint64_t *s) {            /* xorshift64*, determinista */
+static uint64_t rng_next(uint64_t *s) {
     uint64_t x = *s;
     x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
     *s = x;
@@ -171,45 +174,67 @@ static void check_no_overlap(void **p, const size_t *n, size_t count) {
     }
 }
 
-/* Los mutex tienen que estar libres cuando no hay ninguna llamada en curso. */
 static void check_mutexes_released(void) {
-    int r = pthread_mutex_trylock(&smallMediumMutex);
-    CHECKF(r == 0, "smallMediumMutex quedo tomado (return sin unlock?)");
-    pthread_mutex_unlock(&smallMediumMutex);
-    //r = pthread_mutex_trylock(&largeMutex);
-    //CHECKF(r == 0, "largeMutex quedo tomado (return sin unlock?)");
-    //pthread_mutex_unlock(&largeMutex);
+    int r = pthread_mutex_trylock(&smallMutex);
+    CHECKF(r == 0, "smallMutex quedo tomado (return sin unlock?)");
+    pthread_mutex_unlock(&smallMutex);
+
+    r = pthread_mutex_trylock(&mediumMutex);
+    CHECKF(r == 0, "mediumMutex quedo tomado (return sin unlock?)");
+    pthread_mutex_unlock(&mediumMutex);
+}
+
+static size_t count_used_small_slots(void) {
+    size_t used = 0;
+    for (size_t i = 0; i < BITMAP_SIZE; i++) {
+        for (int b = 0; b < 8; b++) {
+            if (bitmap[i] & (1u << b)) used++;
+        }
+    }
+    return used;
+}
+
+static void check_small_heap(void) {
+    if (smallSectionStart == 0) {
+        CHECKF(smallSectionEnd == 0, "smallSectionStart=0 pero smallSectionEnd=%p", (void *)smallSectionEnd);
+        CHECKF(count_used_small_slots() == 0, "no hay smallSection pero el bitmap tiene bits activos");
+        return;
+    }
+    CHECKF(smallSectionEnd == smallSectionStart + PAGE_SIZE,
+           "smallSectionEnd=%p inesperado (start=%p)", (void *)smallSectionEnd, (void *)smallSectionStart);
+    CHECKF(smallSectionStart % PG == 0, "smallSectionStart no alineado a pagina");
 }
 
 /*
- * Verifica TODOS los invariantes del heap chico/mediano y de la lista de libres.
- * Un CHECK que falla imprime el motivo y termina el test.
+ * Verifica TODOS los invariantes del heap small (bitmap) y medium (lista de libres).
  */
 static void check_heap(void) {
     check_mutexes_released();
+    check_small_heap();
 
-    if (smallMediumFirst == NULL) {
-        CHECK(smallMediumLast == NULL);
-        CHECKF(freeTail == NULL, "no hay heap pero freeTail=%p (puntero a una reserva anterior?)", (void *)freeTail);
+    if (mediumFirst == NULL) {
+        CHECK(mediumLast == NULL);
+        CHECKF(freeHead == NULL, "no hay heap medium pero freeHead=%p", (void *)freeHead);
         return;
     }
 
-    char *base = (char *)smallMediumFirst;
-    CHECK(/*sectionBrk > base &&*/ sectionBrk <= sectionFinal);
+    uintptr_t base = (uintptr_t)mediumFirst;
+    CHECK(sectionBrk > base && sectionBrk <= sectionFinal);
     size_t slots = (size_t)(sectionBrk - base) / 16;
-    uint8_t *starts = calloc(slots / 8 + 1, 1);            /* bitmap: inicio de cada bloque */
+    uint8_t *starts = calloc(slots / 8 + 1, 1);
     CHECK(starts != NULL);
 
     Block *prev = NULL;
     size_t nfree = 0, count = 0;
-    for (Block *b = smallMediumFirst; (char *)b < sectionBrk; ) {
+    for (Block *b = mediumFirst; (uintptr_t)b < sectionBrk; ) {
         CHECKF(((uintptr_t)(b + 1)) % ALIGNMENT == 0, "payload de %p desalineado", (void *)b);
         CHECKF(blk_size(b) % ALIGNMENT == 0, "bloque %p: size=%zu no es multiplo de %zu",
                (void *)b, blk_size(b), (size_t)ALIGNMENT);
-        CHECKF(blk_size(b) >= MIN_SIZE, "bloque %p: payload de %zu < MIN_SIZE (no entra la lista de libres)",
+        CHECKF(blk_size(b) >= MIN_SIZE, "bloque %p: payload de %zu < MIN_SIZE",
                (void *)b, blk_size(b));
-        CHECKF(blk_is_small(b), "bloque %p sin flag de chico/mediano", (void *)b);
-        CHECKF((char *)(b + 1) + blk_size(b) <= sectionBrk, "bloque %p se pasa de sectionBrk", (void *)b);
+        CHECKF(blk_is_medium(b), "bloque %p sin flag BLOCK_TYPE (medium)", (void *)b);
+        CHECKF((uintptr_t)(b + 1) + blk_size(b) <= sectionBrk, "bloque %p se pasa de sectionBrk", (void *)b);
+
         if (prev == NULL) {
             CHECKF(b->prev_size == 0, "el primer bloque tiene prev_size=%zu", b->prev_size);
         } else {
@@ -220,44 +245,99 @@ static void check_heap(void) {
             CHECKF(!(blk_is_free(prev) && blk_is_free(b)),
                    "dos bloques libres consecutivos (%p y %p): falto coalescer", (void *)prev, (void *)b);
         }
-        size_t slot = (size_t)((char *)b - base) / 16;
+
+        size_t slot = (size_t)((uintptr_t)b - base) / 16;
         starts[slot / 8] |= (uint8_t)(1u << (slot % 8));
         if (blk_is_free(b)) nfree++;
         prev = b;
         b = (Block *)((char *)(b + 1) + blk_size(b));
         CHECK(++count < 200000000);
-        if ((char *)b >= sectionBrk) {
-            CHECKF((char *)b == sectionBrk, "el recorrido termina en %p y sectionBrk es %p", (void *)b, (void *)sectionBrk);
+        if ((uintptr_t)b >= sectionBrk) {
+            CHECKF((uintptr_t)b == sectionBrk, "el recorrido termina en %p y sectionBrk es %p",
+                   (void *)b, (void *)sectionBrk);
         }
     }
-    CHECKF(prev == smallMediumLast, "smallMediumLast=%p pero el ultimo real es %p",
-           (void *)smallMediumLast, (void *)prev);
+    CHECKF(prev == mediumLast, "mediumLast=%p pero el ultimo real es %p",
+           (void *)mediumLast, (void *)prev);
 
-    /* Lista de libres: exactamente el conjunto de bloques libres. */
+    /* Lista de libres: exactamente el conjunto de bloques libres en medium. */
     size_t listed = 0;
     Block *lprev = NULL;
-    for (Block *n = freeTail; n != NULL; n = LINKS(n)->next_free) {
-        CHECKF((char *)n >= base && (char *)n < sectionBrk && ((uintptr_t)n) % 16 == 0,
-               "lista de libres: nodo %p fuera del heap (puntero basura o de otra reserva)", (void *)n);
-        size_t slot = (size_t)((char *)n - base) / 16;
+    for (Block *n = freeHead; n != NULL; n = LINKS(n)->next_free) {
+        CHECKF((uintptr_t)n >= base && (uintptr_t)n < sectionBrk && ((uintptr_t)n) % 16 == 0,
+               "lista de libres: nodo %p fuera del heap medium", (void *)n);
+        size_t slot = (size_t)((uintptr_t)n - base) / 16;
         CHECKF(starts[slot / 8] & (1u << (slot % 8)), "lista de libres: %p no es el inicio de ningun bloque", (void *)n);
         CHECKF(blk_is_free(n), "lista de libres: el bloque %p esta en la lista pero esta OCUPADO", (void *)n);
         CHECKF(LINKS(n)->prev_free == lprev, "lista de libres: prev_free de %p es %p y deberia ser %p",
                (void *)n, (void *)LINKS(n)->prev_free, (void *)lprev);
-        CHECKF(++listed <= nfree, "lista de libres: mas nodos (%zu) que bloques libres (%zu): ciclo o duplicados", listed, nfree);
+        CHECKF(++listed <= nfree, "lista de libres: mas nodos (%zu) que bloques libres (%zu)", listed, nfree);
         lprev = n;
     }
     CHECKF(listed == nfree, "lista de libres: %zu nodos pero el heap tiene %zu bloques libres", listed, nfree);
     free(starts);
 }
 
-/* Todo liberado: un unico bloque libre, que es toda la lista. */
 static void check_clean(void) {
     check_heap();
-    CHECK(smallMediumFirst != NULL);
-    CHECKF(smallMediumFirst == smallMediumLast && blk_is_free(smallMediumFirst),
-           "tras liberar todo deberia quedar 1 bloque libre");
-    CHECKF(freeTail == smallMediumFirst, "ese unico bloque libre deberia ser la unica entrada de la lista");
+    CHECKF(count_used_small_slots() == 0, "quedaron %zu slots small ocupados", count_used_small_slots());
+    if (mediumFirst != NULL) {
+        CHECKF(mediumFirst == mediumLast && blk_is_free(mediumFirst),
+               "tras liberar todo deberia quedar 1 bloque libre en medium");
+        CHECKF(freeHead == mediumFirst, "ese unico bloque libre deberia ser la unica entrada de la lista");
+    }
+}
+
+/* ========================================================================= */
+/*  SMALL SLAB / BITMAP                                                      */
+/* ========================================================================= */
+
+static void test_small_bitmap_exact_routing_and_capacity(void) {
+    void *p[SMALL_SLOTS];
+    for (size_t i = 0; i < SMALL_SLOTS; i++) {
+        size_t req = 1 + (i % MIN_SIZE); /* 1..MIN_SIZE -> todos alinean a MIN_SIZE */
+        p[i] = ALLOC(req);
+        CHECKF(is_in_small(p[i]), "mi_malloc(%zu) = %p no fue a smallSection", req, p[i]);
+        CHECKF(((uintptr_t)p[i] - smallSectionStart) % MIN_SIZE == 0, "slot small desalineado");
+        fill(p[i], MIN_SIZE, (unsigned)i);
+    }
+    CHECKF(count_used_small_slots() == SMALL_SLOTS, "se esperaban %zu slots ocupados", SMALL_SLOTS);
+    CHECKF(mediumFirst == NULL, "no deberia haberse inicializado medium antes de llenar el bitmap");
+
+    /* Fallback: bitmap lleno -> debe caer a medium sin fallar */
+    void *overflow = ALLOC(16);
+    CHECKF(is_in_medium(overflow), "con bitmap lleno, mi_malloc(16) = %p deberia caer a medium", overflow);
+    fill(overflow, 16, 9999);
+
+    for (size_t i = 0; i < SMALL_SLOTS; i++) CHECK_PATTERN(p[i], MIN_SIZE, (unsigned)i);
+    CHECK_PATTERN(overflow, 16, 9999);
+    check_heap();
+
+    for (size_t i = 0; i < SMALL_SLOTS; i++) mi_free(p[i]);
+    mi_free(overflow);
+    check_clean();
+}
+
+static void test_small_reuse_after_free(void) {
+    void *a = ALLOC(8);
+    void *b = ALLOC(16);
+    CHECK(is_in_small(a) && is_in_small(b));
+    fill(b, 16, 42);
+    mi_free(a);
+
+    void *c = ALLOC(1);
+    CHECKF(c == a, "esperaba reutilizar el slot small liberado %p y devolvio %p", a, c);
+    CHECK_PATTERN(b, 16, 42);
+    mi_free(b);
+    mi_free(c);
+    check_clean();
+}
+
+static void test_small_double_free_aborts(void) {
+    void *p = ALLOC(8);
+    CHECK(is_in_small(p));
+    mi_free(p);
+    mi_free(p); /* tiene que hacer abort() */
 }
 
 /* ========================================================================= */
@@ -266,22 +346,21 @@ static void check_clean(void) {
 
 static void test_basic_alignment_and_no_overlap(void) {
     enum { N = 701 };
-    void *p[N]; size_t n[N], m[N];
-    for (size_t i = 0; i < N; i++) {
+    void *p[N]; size_t n[N];
+    for (size_t i = 16; i < N; i++) {
         n[i] = i;
         p[i] = ALLOC(n[i]);
         CHECKF((uintptr_t)p[i] % ALIGNMENT == 0, "mi_malloc(%zu) = %p no esta alineado", n[i], p[i]);
-        CHECKF(blk_size(BLOCK_OF(p[i])) >= n[i], "bloque de %zu < pedido %zu", blk_size(BLOCK_OF(p[i])), n[i]);
-        m[i] = n[i] ? n[i] : 1;
+        CHECKF(payload_capacity(p[i]) >= n[i], "bloque de %zu < pedido %zu", payload_capacity(p[i]), n[i]);
     }
-    check_no_overlap(p, m, N);
+    check_no_overlap(p + 16, n + 16, N - 16);
     check_heap();
-    for (size_t i = 0; i < N; i++) mi_free(p[i]);
+    for (size_t i = 16; i < N; i++) mi_free(p[i]);
     check_clean();
 }
 
 static void test_basic_payload_fully_writable(void) {
-    static const size_t sizes[] = {1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 100, 255,
+    static const size_t sizes[] = {1, 8, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 100, 255,
                                    256, 257, 511, 512, 513, 1000, 4096, 4097, 5000, 65536, 100000};
     enum { N = sizeof sizes / sizeof sizes[0] };
     void *p[N];
@@ -295,17 +374,18 @@ static void test_basic_payload_fully_writable(void) {
 static void test_basic_free_null_is_noop(void) {
     mi_free(NULL);
     void *p = ALLOC(16);
+    void *m = ALLOC(64);
     mi_free(NULL);
     mi_free(p);
+    mi_free(m);
     check_clean();
 }
 
 static void test_basic_malloc_zero(void) {
     void *p = mi_malloc(0);
-    CHECK(p != NULL);                                   /* bloque minimo: nunca NULL */
+    CHECK(p != NULL);
     CHECK((uintptr_t)p % ALIGNMENT == 0);
-    CHECKF(blk_size(BLOCK_OF(p)) >= MIN_SIZE, "malloc(0) dio un bloque de %zu bytes: no entra la lista de libres",
-           blk_size(BLOCK_OF(p)));
+    CHECKF(is_in_small(p), "malloc(0) deberia ir al slab small (size == MIN_SIZE)");
     void *q = ALLOC(32);
     CHECK(p != q);
     fill(q, 32, 7);
@@ -331,13 +411,13 @@ static void test_basic_many_small_blocks_do_not_overlap(void) {
 }
 
 /* ========================================================================= */
-/*  METADATA                                                                 */
+/*  METADATA (MEDIUM)                                                        */
 /* ========================================================================= */
 
 static void test_meta_first_block_has_no_prev(void) {
     void *a = ALLOC(100), *b = ALLOC(100);
     Block *A = BLOCK_OF(a);
-    CHECK(A == smallMediumFirst);
+    CHECK(A == mediumFirst);
     CHECK(A->prev_size == 0);
     CHECK(blk_prev(A) == NULL);
     CHECK(blk_prev(BLOCK_OF(b)) == A);
@@ -345,8 +425,6 @@ static void test_meta_first_block_has_no_prev(void) {
     check_clean();
 }
 
-/* Liberar sin fusion enciende el bit "anterior libre" del siguiente; volver a alocar lo apaga
- * SIN tocar el tamaño anterior (el bug de usar ++ / -- sobre un bit que no estaba en el estado esperado). */
 static void test_meta_prev_bit_sync_on_free_and_realloc(void) {
     void *a = ALLOC(100), *b = ALLOC(200), *c = ALLOC(300);
     Block *B = BLOCK_OF(b), *C = BLOCK_OF(c);
@@ -367,24 +445,24 @@ static void test_meta_prev_bit_sync_on_free_and_realloc(void) {
     check_clean();
 }
 
-/* Un bloque entregado SIN partir es mas grande que lo pedido y tiene que seguir siendo "chico":
- * clasificar por tamaño lo mandaria a munmap. */
-static void test_meta_unsplit_block_stays_small_after_free(void) {
-    void *a = ALLOC(64), *g = ALLOC(16);
+/* Un bloque mediano entregado SIN partir es mas grande que lo pedido y tiene que conservar
+ * el bit BLOCK_TYPE (2); si lo perdiera, mi_free lo mandaria a munmap. */
+static void test_meta_unsplit_block_stays_medium_after_free(void) {
+    void *a = ALLOC(64), *g = ALLOC(64);
     mi_free(a);
-    void *p = ALLOC(48);                               /* 64 < 48 + header + MIN_SIZE: no se parte */
+    void *p = ALLOC(48); /* 64 < 48 + BLOCK_SIZE + MIN_MEDIUM_SIZE: no se parte */
     CHECK(p == a);
     CHECK(blk_size(BLOCK_OF(p)) == 64);
-    CHECK(blk_is_small(BLOCK_OF(p)));
+    CHECK(blk_is_medium(BLOCK_OF(p)));
     mi_free(p);
-    CHECK(blk_is_free(BLOCK_OF(p)) && blk_is_small(BLOCK_OF(p)));
+    CHECK(blk_is_free(BLOCK_OF(p)) && blk_is_medium(BLOCK_OF(p)));
     check_heap();
     mi_free(g);
     check_clean();
 }
 
 /* ========================================================================= */
-/*  SPLIT / REUTILIZACION / COALESCING                                       */
+/*  SPLIT / REUTILIZACION / COALESCING (MEDIUM)                              */
 /* ========================================================================= */
 
 static void test_reuse_freed_block_is_first_candidate(void) {
@@ -398,7 +476,7 @@ static void test_reuse_freed_block_is_first_candidate(void) {
 }
 
 static void test_split_leaves_free_remainder_in_list(void) {
-    void *a = ALLOC(512), *g = ALLOC(16);
+    void *a = ALLOC(512), *g = ALLOC(64);
     Block *G = BLOCK_OF(g);
     mi_free(a);
     void *p = ALLOC(64);
@@ -406,26 +484,27 @@ static void test_split_leaves_free_remainder_in_list(void) {
     Block *R = blk_next(BLOCK_OF(p));
     CHECK(R != NULL && R != G);
     CHECK(blk_is_free(R));
-    CHECKF(blk_size(R) == 512 - BLOCK_SIZE - 64, "resto: %zu, esperado %zu", blk_size(R), (size_t)(512 - BLOCK_SIZE - 64));
-    check_heap();                                      /* verifica que R este en la lista */
+    CHECKF(blk_size(R) == 512 - BLOCK_SIZE - 64, "resto: %zu, esperado %zu",
+           blk_size(R), (size_t)(512 - BLOCK_SIZE - 64));
+    check_heap();
     mi_free(p); mi_free(g);
     check_clean();
 }
 
-/* Ataque a trySplit: para cada tamaño de hueco H y cada pedido R <= H, se parte si y solo si
- * el sobrante entra (header + MIN_SIZE); si no, se entrega entero. */
+/* En v8, trySplit parte si real_size(BlockData) >= sizeMin + BLOCK_SIZE + MIN_MEDIUM_SIZE.
+ * Los pedidos medianos tienen sizeMin >= 32 (ya que <= 16 va al slab small). */
 static void test_split_threshold_sweep(void) {
     static const size_t holes[] = {32, 48, 64, 80, 96, 112, 128, 256, 512};
     for (size_t hi = 0; hi < sizeof holes / sizeof holes[0]; hi++) {
         size_t H = holes[hi];
-        for (size_t R = 16; R <= H; R += 16) {
-            void *a = ALLOC(H), *g = ALLOC(16);
+        for (size_t R = 32; R <= H; R += 16) {
+            void *a = ALLOC(H), *g = ALLOC(64);
             Block *A = BLOCK_OF(a), *G = BLOCK_OF(g);
             CHECKF(blk_size(A) == H, "hueco %zu: el bloque mide %zu", H, blk_size(A));
             mi_free(a);
             void *p = ALLOC(R);
             CHECKF(p == a, "hueco %zu, pedido %zu: no se reutilizo el hueco", H, R);
-            bool splits = (H - R >= BLOCK_SIZE + MIN_SIZE);
+            bool splits = (H >= R + BLOCK_SIZE + MIN_MEDIUM_SIZE);
             size_t expect = splits ? R : H;
             CHECKF(blk_size(BLOCK_OF(p)) == expect, "hueco %zu, pedido %zu: size=%zu, esperado %zu",
                    H, R, blk_size(BLOCK_OF(p)), expect);
@@ -449,7 +528,7 @@ static void test_coalescing_all_free_orders(void) {
     for (int k = 0; k < 6; k++) {
         void *blk[3];
         for (int i = 0; i < 3; i++) blk[i] = ALLOC(sz[i]);
-        void *guard = ALLOC(16);
+        void *guard = ALLOC(64);
         size_t total = 2 * BLOCK_SIZE;
         for (int i = 0; i < 3; i++) total += blk_size(BLOCK_OF(blk[i]));
 
@@ -471,7 +550,7 @@ static void test_coalescing_free_all_in_shuffled_order(void) {
     CHECK(p);
     uint64_t rng = 2024;
     for (int i = 0; i < N; i++) p[i] = ALLOC(1 + rng_next(&rng) % 512);
-    for (int i = N - 1; i > 0; i--) {                              /* Fisher-Yates */
+    for (int i = N - 1; i > 0; i--) {
         int j = (int)(rng_next(&rng) % (uint64_t)(i + 1));
         void *t = p[i]; p[i] = p[j]; p[j] = t;
     }
@@ -495,10 +574,11 @@ static void test_free_does_not_corrupt_neighbors(void) {
     check_clean();
 }
 
-static void test_double_free_aborts(void) {
+static void test_medium_double_free_aborts(void) {
     void *p = ALLOC(64);
+    CHECK(is_in_medium(p));
     mi_free(p);
-    mi_free(p);            /* tiene que hacer abort() */
+    mi_free(p); /* tiene que hacer abort() */
 }
 
 /* ========================================================================= */
@@ -512,22 +592,24 @@ static void test_large_basic(void) {
     for (size_t i = 0; i < N; i++) {
         p[i] = ALLOC(sizes[i]);
         CHECK((uintptr_t)p[i] % ALIGNMENT == 0);
-        CHECK(!blk_is_small(BLOCK_OF(p[i])));
+        CHECK(!blk_is_medium(BLOCK_OF(p[i])));
         CHECK(!blk_is_free(BLOCK_OF(p[i])));
-        CHECKF(blk_size(BLOCK_OF(p[i])) == align_size(sizes[i]), "bloque grande de %zu mide %zu", sizes[i], blk_size(BLOCK_OF(p[i])));
+        CHECKF(blk_size(BLOCK_OF(p[i])) == align_size(sizes[i]), "bloque grande de %zu mide %zu",
+               sizes[i], blk_size(BLOCK_OF(p[i])));
         fill(p[i], sizes[i], (unsigned)i);
     }
-    CHECKF(smallMediumFirst == NULL, "una alocacion grande inicializo la reserva chica/mediana");
+    CHECKF(mediumFirst == NULL, "una alocacion grande inicializo la reserva mediana");
+    CHECKF(smallSectionStart == 0, "una alocacion grande inicializo el slab small");
     for (size_t i = 0; i < N; i++) CHECK_PATTERN(p[i], sizes[i], (unsigned)i);
     for (size_t i = 0; i < N; i++) mi_free(p[i]);
     check_mutexes_released();
 }
 
-static void test_large_threshold_between_small_and_large(void) {
-    void *s = ALLOC(MIN_LARGE_SIZE), *l = ALLOC(MIN_LARGE_SIZE + 1);
-    CHECK(blk_is_small(BLOCK_OF(s)));
-    CHECK(!blk_is_small(BLOCK_OF(l)));
-    mi_free(s); mi_free(l);
+static void test_large_threshold_between_medium_and_large(void) {
+    void *m = ALLOC(MIN_LARGE_SIZE), *l = ALLOC(MIN_LARGE_SIZE + 1);
+    CHECK(blk_is_medium(BLOCK_OF(m)));
+    CHECK(!blk_is_medium(BLOCK_OF(l)));
+    mi_free(m); mi_free(l);
     check_clean();
 }
 
@@ -535,7 +617,7 @@ static void test_large_free_really_unmaps(void) {
     size_t n = 1u << 20;
     void *p = ALLOC(n);
     char *first = (char *)BLOCK_OF(p);
-    char *last  = (char *)p + n - 1;                  /* ultimo byte util del bloque */
+    char *last  = (char *)p + n - 1;
     mi_free(p);
     unsigned char vec;
     errno = 0;
@@ -556,16 +638,18 @@ static void test_large_free_order_and_independence(void) {
         CHECK_PATTERN(p[i], n[i], (unsigned)i);
         mi_free(p[i]);
         p[i] = NULL;
-        for (int j = 0; j < N; j++) if (p[j]) CHECK_PATTERN(p[j], n[j], (unsigned)j);   /* liberar uno no toca a los demas */
+        for (int j = 0; j < N; j++) if (p[j]) CHECK_PATTERN(p[j], n[j], (unsigned)j);
     }
 }
 
-static void test_small_and_large_interleaved(void) {
-    enum { N = 200 };
+static void test_small_medium_and_large_interleaved(void) {
+    enum { N = 300 };
     void *p[N]; size_t n[N];
     uint64_t rng = 99;
     for (size_t i = 0; i < N; i++) {
-        n[i] = (i % 2 == 0) ? 1 + rng_next(&rng) % 512 : 513 + rng_next(&rng) % 20000;
+        if (i % 3 == 0)      n[i] = 1 + rng_next(&rng) % 16;          /* small */
+        else if (i % 3 == 1) n[i] = 17 + rng_next(&rng) % 496;        /* medium */
+        else                 n[i] = 513 + rng_next(&rng) % 20000;     /* large */
         p[i] = ALLOC(n[i]);
         fill(p[i], n[i], (unsigned)i);
     }
@@ -583,24 +667,27 @@ static void test_edge_size_overflow_returns_null(void) {
     size_t bad[] = {SIZE_MAX, SIZE_MAX - 1, SIZE_MAX - 8, SIZE_MAX - 15, SIZE_MAX - 31, SIZE_MAX - 4095};
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         void *p = mi_malloc(bad[i]);
-        CHECKF(p == NULL, "mi_malloc(SIZE_MAX - %zu) devolvio %p (overflow sin detectar)", (size_t)(SIZE_MAX - bad[i]), p);
+        CHECKF(p == NULL, "mi_malloc(SIZE_MAX - %zu) devolvio %p (overflow sin detectar)",
+               (size_t)(SIZE_MAX - bad[i]), p);
     }
     check_mutexes_released();
 }
 
 static void test_edge_absurd_size_returns_null_and_allocator_survives(void) {
-    CHECK(mi_malloc(SIZE_MAX / 2) == NULL);            /* mmap tiene que fallar */
+    CHECK(mi_malloc(SIZE_MAX / 2) == NULL);
     check_mutexes_released();
-    void *a = ALLOC(100), *b = ALLOC(1u << 20);
-    fill(a, 100, 1); fill(b, 1u << 20, 2);
-    CHECK_PATTERN(a, 100, 1);
-    CHECK_PATTERN(b, 1u << 20, 2);
-    mi_free(a); mi_free(b);
+    void *s = ALLOC(16), *a = ALLOC(100), *b = ALLOC(1u << 20);
+    fill(s, 16, 1); fill(a, 100, 2); fill(b, 1u << 20, 3);
+    CHECK_PATTERN(s, 16, 1);
+    CHECK_PATTERN(a, 100, 2);
+    CHECK_PATTERN(b, 1u << 20, 3);
+    mi_free(s); mi_free(a); mi_free(b);
     check_clean();
 }
 
 /* Si el mmap inicial falla el allocator no puede quedar "envenenado". */
-static void test_edge_failed_init_mmap_is_retryable(void) {
+/* Si el mmap inicial de medium falla, hace fallback a large y no deja el allocator "envenenado". */
+static void test_edge_failed_init_mmap_falls_back_and_is_retryable(void) {
 #if REGION_SIZE <= (128UL << 20)
     skip_test("REGION_SIZE es chico: no hay forma de hacer fallar el mmap inicial con RLIMIT_AS");
 #else
@@ -610,66 +697,92 @@ static void test_edge_failed_init_mmap_is_retryable(void) {
     lim.rlim_cur = 128UL << 20;
     CHECK(setrlimit(RLIMIT_AS, &lim) == 0);
 
-    CHECK(mi_malloc(16) == NULL);
+    /* 64 intenta initMediumSection (1 GiB -> falla con 128 MiB) y cae a largeMalloc */
+    void *p1 = ALLOC(64);
     check_mutexes_released();
-    CHECKF(smallMediumFirst == NULL, "tras el fallo smallMediumFirst=%p (deberia seguir en NULL)", (void *)smallMediumFirst);
-    CHECK(mi_malloc(16) == NULL);                      /* 2do intento: no debe romperse */
-    check_mutexes_released();
-    void *big = ALLOC(1UL << 20);                       /* los grandes no usan la reserva */
-    mi_free(big);
+    CHECKF(mediumFirst == NULL, "tras el fallo mediumFirst=%p (deberia seguir en NULL)", (void *)mediumFirst);
+    CHECKF(!blk_is_medium(BLOCK_OF(p1)), "64 deberia haber hecho fallback a bloque grande");
+    fill(p1, 64, 10);
 
-    CHECK(setrlimit(RLIMIT_AS, &orig) == 0);           /* vuelve la memoria... */
-    void *r = ALLOC(16);
+    /* 2do intento con limite: vuelve a fallar medium y cae a large sin romperse */
+    void *p2 = ALLOC(64);
+    check_mutexes_released();
+    CHECKF(mediumFirst == NULL, "tras el 2do fallo mediumFirst=%p", (void *)mediumFirst);
+    CHECKF(!blk_is_medium(BLOCK_OF(p2)), "2do pedido de 64 deberia haber caido a bloque grande");
+    fill(p2, 64, 20);
+
+    CHECK_PATTERN(p1, 64, 10);
+    CHECK_PATTERN(p2, 64, 20);
+    mi_free(p1);
+    mi_free(p2);
+
+    /* Restaura el limite de memoria: el siguiente pedido tiene que inicializar medium */
+    CHECK(setrlimit(RLIMIT_AS, &orig) == 0);
+    void *r = ALLOC(64);
+    CHECKF(is_in_medium(r) && blk_is_medium(BLOCK_OF(r)),
+           "al restaurar RLIMIT_AS, 64 deberia alocar en la region medium");
     mi_free(r);
     check_clean();
 #endif
 }
 
-/* Compilar con una reserva chica:  -DREGION_SIZE='(256UL*1024)' */
-static void test_region_exhaustion_returns_null(void) {
+/* Compilar con una reserva chica:  -DREGION_SIZE='(256UL*1024)'
+ * En v8, cuando la region medium se llena, mi_malloc hace fallback a largeMalloc (mmap). */
+static void test_region_exhaustion_falls_back_to_large(void) {
 #if REGION_SIZE > (64UL << 20)
     skip_test("compilar con -DREGION_SIZE='(256UL*1024)' para probar el agotamiento de la reserva");
 #else
-    size_t cap = REGION_SIZE / 512 + 1000;
-    void **p = calloc(cap, sizeof *p);
+    size_t max_in_region = REGION_SIZE / (512 + BLOCK_SIZE);
+    size_t total_allocs = max_in_region + 10;
+    void **p = calloc(total_allocs, sizeof *p);
     CHECK(p);
-    size_t count = 0;
-    for (; count < cap; count++) {
-        p[count] = mi_malloc(512);
-        if (p[count] == NULL) break;
-        fill(p[count], 512, (unsigned)count);
+
+    size_t in_med = 0, in_large = 0;
+    for (size_t i = 0; i < total_allocs; i++) {
+        p[i] = ALLOC(512);
+        fill(p[i], 512, (unsigned)i);
+        if (is_in_medium(p[i])) in_med++;
+        else {
+            CHECKF(!blk_is_medium(BLOCK_OF(p[i])), "bloque %p fuera de medium pero marcado como medium", p[i]);
+            in_large++;
+        }
     }
-    CHECKF(count < cap, "nunca devolvio NULL tras %zu alocaciones de 512 bytes", count);
-    CHECKF(count > 0 && count * 512 <= REGION_SIZE, "alocaciones exitosas: %zu", count);
+    CHECKF(in_med > 0 && in_med <= max_in_region, "bloques en medium: %zu", in_med);
+    CHECKF(in_large >= 10, "se esperaban al menos 10 fallbacks a large, hubo %zu", in_large);
     check_mutexes_released();
-    for (size_t i = 0; i < count; i++) CHECK_PATTERN(p[i], 512, (unsigned)i);
-    check_heap();                                      /* el fallo no dejo la lista a medias */
-    for (size_t i = 0; i < count; i++) mi_free(p[i]);
+
+    for (size_t i = 0; i < total_allocs; i++) CHECK_PATTERN(p[i], 512, (unsigned)i);
+    check_heap();
+
+    for (size_t i = 0; i < total_allocs; i++) mi_free(p[i]);
     check_clean();
-    void *again = ALLOC(512);                          /* liberado todo, tiene que volver a andar */
+
+    void *again = ALLOC(512);
+    CHECK(is_in_medium(again));
     mi_free(again);
     check_clean();
     free(p);
 #endif
 }
 
-/* cleanDebug tiene que dejar TODO el estado como nuevo; si no, la lista de libres de la
- * nueva reserva queda enganchada a bloques de la anterior. */
+/* cleanDebug tiene que dejar TODO el estado como nuevo.
+ * Nota: en mimalloc.c v8 recorda limpiar tambien `memset(bitmap, 0, sizeof(bitmap));` en cleanDebug! */
 static void test_misc_cleanDebug_resets_all_state(void) {
-    void *a = ALLOC(100), *b = ALLOC(200);
-    mi_free(a);                                        /* estado sucio: b vivo, hueco libre en la lista */
-    (void)b;
+    void *s = ALLOC(16), *a = ALLOC(100), *b = ALLOC(200);
+    mi_free(a);
+    (void)s; (void)b;
     cleanDebug();
-    CHECK(smallMediumFirst == NULL && smallMediumLast == NULL);
-    CHECKF(freeTail == NULL, "cleanDebug no reseteo la lista de libres (freeTail=%p apunta a la reserva anterior)", (void *)freeTail);
+    CHECK(mediumFirst == NULL && mediumLast == NULL);
+    CHECK(smallSectionStart == 0 && smallSectionEnd == 0);
+    CHECKF(freeHead == NULL, "cleanDebug no reseteo la lista de libres (freeHead=%p)", (void *)freeHead);
     void *c = ALLOC(100);
-    check_heap();                                      /* la lista solo puede tener bloques de la reserva nueva */
+    check_heap();
     mi_free(c);
     check_clean();
 }
 
 /* ========================================================================= */
-/*  CRECIMIENTO DE LA REGION                                                 */
+/*  CRECIMIENTO DE LA REGION (MEDIUM)                                        */
 /* ========================================================================= */
 
 static void test_region_every_block_inside_enabled_pages(void) {
@@ -678,30 +791,32 @@ static void test_region_every_block_inside_enabled_pages(void) {
     for (int i = 0; i < N; i++) p[i] = ALLOC(512);
     for (int i = 0; i < N; i += 3) { mi_free(p[i]); p[i] = NULL; }
 
-    char *base = (char *)smallMediumFirst;
-    CHECKF(sectionFinal - base == (ptrdiff_t)REGION_SIZE, "sectionFinal - base = %td, esperado REGION_SIZE", (ptrdiff_t)(sectionFinal - base));
+    uintptr_t base = (uintptr_t)mediumFirst;
+    CHECKF(sectionFinal - base == REGION_SIZE, "sectionFinal - base = %zu, esperado REGION_SIZE",
+           (size_t)(sectionFinal - base));
     CHECK(sectionBrk > base && sectionBrk <= sectionFinal);
     CHECKF((size_t)(sectionBrk - base) % PG == 0, "sectionBrk no esta alineado a pagina");
 
-    for (Block *b = smallMediumFirst; b != NULL; b = blk_next(b)) {
-        char *end = (char *)(b + 1) + blk_size(b);
-        CHECKF(end <= sectionBrk, "el bloque %p termina %td bytes mas alla de sectionBrk", (void *)b, (ptrdiff_t)(end - sectionBrk));
+    for (Block *b = mediumFirst; b != NULL; b = blk_next(b)) {
+        uintptr_t end = (uintptr_t)(b + 1) + blk_size(b);
+        CHECKF(end <= sectionBrk, "el bloque %p termina %zu bytes mas alla de sectionBrk",
+               (void *)b, (size_t)(end - sectionBrk));
     }
-    /* Tocar todo el payload: si alguna pagina sigue en PROT_NONE, aca hay SIGSEGV.
-     * En los libres se respetan los punteros de la lista (primeros bytes). */
-    for (Block *b = smallMediumFirst; b != NULL; b = blk_next(b)) {
+    for (Block *b = mediumFirst; b != NULL; b = blk_next(b)) {
         size_t skip = blk_is_free(b) ? sizeof(FreeBlock) : 0;
         memset((char *)(b + 1) + skip, 0xAB, blk_size(b) - skip);
     }
     check_heap();
+    for (int i = 0; i < N; i++) if (p[i]) mi_free(p[i]);
+    check_clean();
 }
 
 static void test_region_growth_is_proportional(void) {
     enum { N = 1000 };
     void *p[N];
-    for (int i = 0; i < N; i++) p[i] = ALLOC(16);
-    size_t needed  = (size_t)N * (BLOCK_SIZE + 16);
-    size_t enabled = (size_t)(sectionBrk - (char *)smallMediumFirst);
+    for (int i = 0; i < N; i++) p[i] = ALLOC(32); /* 32 -> va directo a medium */
+    size_t needed  = (size_t)N * (BLOCK_SIZE + 32);
+    size_t enabled = (size_t)(sectionBrk - (uintptr_t)mediumFirst);
     CHECKF(enabled >= needed, "habilitado %zu < necesario %zu", enabled, needed);
     CHECKF(enabled <= needed + 4 * PG, "habilitaste %zu bytes para usar %zu (crece de mas)", enabled, needed);
     for (int i = 0; i < N; i++) mi_free(p[i]);
@@ -711,20 +826,20 @@ static void test_region_growth_is_proportional(void) {
 static void test_region_alloc_free_loop_does_not_grow(void) {
     void *p = ALLOC(64);
     mi_free(p);
-    char *base = (char *)smallMediumFirst;
+    uintptr_t base = (uintptr_t)mediumFirst;
     size_t before = (size_t)(sectionBrk - base);
     for (int i = 0; i < 100000; i++) {
         p = ALLOC(64);
         mi_free(p);
         size_t now = (size_t)(sectionBrk - base);
-        CHECKF(now <= before + 4 * PG, "iteracion %d: sectionBrk crecio %zu bytes con 1 solo bloque vivo", i, now - before);
+        CHECKF(now <= before + 4 * PG, "iteracion %d: sectionBrk crecio %zu bytes con 1 solo bloque vivo",
+               i, now - before);
     }
     check_clean();
 }
 
-/* Barrido de tamaños: cada tamaño desplaza los headers respecto de los limites de pagina. */
 static void test_region_page_boundary_size_sweep(void) {
-    for (size_t s = 16; s <= 512; s += 16) {
+    for (size_t s = 32; s <= 512; s += 16) {
         size_t count = (6 * PG) / (s + BLOCK_SIZE) + 3;
         void **p = calloc(count, sizeof *p);
         CHECK(p);
@@ -735,8 +850,8 @@ static void test_region_page_boundary_size_sweep(void) {
         }
         check_heap();
         for (size_t i = 0; i < count; i++) CHECK_PATTERN(p[i], s, (unsigned)i);
-        if ((s / 16) % 2 == 0) for (size_t i = 0; i < count; i++) mi_free(p[i]);       /* hacia adelante */
-        else                   for (size_t i = count; i-- > 0;)   mi_free(p[i]);       /* hacia atras    */
+        if ((s / 16) % 2 == 0) for (size_t i = 0; i < count; i++) mi_free(p[i]);
+        else                   for (size_t i = count; i-- > 0;)   mi_free(p[i]);
         check_clean();
         free(p);
     }
@@ -745,19 +860,7 @@ static void test_region_page_boundary_size_sweep(void) {
 /* ========================================================================= */
 /*  DEVOLVER PAGINAS AL SO (madvise)  +  LISTA DE LIBRES                     */
 /* ========================================================================= */
-/*
- * Los punteros de la lista de libres viven en los primeros bytes del payload de cada
- * bloque libre, y MADV_DONTNEED pone las paginas en cero. Si el rango devuelto arranca
- * en el payload (payload alineado a pagina) se borrarian esos punteros; y si el final
- * no se redondea hacia abajo se pisa el header del bloque siguiente.
- */
 
-/*
- * Aloca "centinelas" mirando las direcciones reales hasta que el payload del PROXIMO bloque
- * quede en el desfase `off` dentro de una pagina. Antes agranda el bloque libre del final
- * (alocando y liberando ~14 paginas) para poder partirlo justo donde hace falta.
- * Devuelve la cantidad de centinelas, o -1.
- */
 static int build_prefix(size_t off, void **sent, size_t *slen, int max) {
     enum { WARM = 100 };
     void *warm[WARM];
@@ -771,8 +874,9 @@ static int build_prefix(size_t off, void **sent, size_t *slen, int max) {
         uintptr_t next = (uintptr_t)last + blk_size(BLOCK_OF(last)) + BLOCK_SIZE;
         size_t d = (off + PG - next % PG) % PG;
         if (d == 0) return n;
-        size_t tailSize = (smallMediumLast && blk_is_free(smallMediumLast)) ? blk_size(smallMediumLast) : 0;
-        int exact = d >= BLOCK_SIZE + MIN_SIZE && d <= BLOCK_SIZE + 512 && tailSize >= d + MIN_SIZE;
+        size_t tailSize = (mediumLast && blk_is_free(mediumLast)) ? blk_size(mediumLast) : 0;
+        /* sz debe ser >= 32 para ir a medium y no al bitmap small */
+        int exact = d >= BLOCK_SIZE + 32 && d <= BLOCK_SIZE + 512 && tailSize >= d + MIN_MEDIUM_SIZE;
         size_t sz = exact ? d - BLOCK_SIZE : 512;
         last = ALLOC(sz);
         sent[n] = last; slen[n++] = sz;
@@ -795,15 +899,16 @@ static void release_scenario(size_t off, int run_blocks, bool check_resident) {
     CHECKF(((uintptr_t)run[0]) % PG == off % PG, "el payload de la tanda quedo en el desfase %zu y se queria %zu",
            (size_t)(((uintptr_t)run[0]) % PG), off % PG);
 
-    for (int i = 0; i < run_blocks; i++) mi_free(run[i]);          /* varias paginas libres: dispara madvise */
+    for (int i = 0; i < run_blocks; i++) mi_free(run[i]);
 
-    check_heap();                                                  /* lista de libres intacta */
+    check_heap();
     for (int i = 0; i < ns; i++)   CHECK_PATTERN(sent[i], slen[i], (unsigned)i);
     for (int i = 0; i < TAIL; i++) CHECK_PATTERN(tail[i], 512, 2000u + (unsigned)i);
 
     if (check_resident) {
         Block *m = BLOCK_OF(run[0]);
-        CHECKF(blk_is_free(m) && blk_size(m) >= 6 * PG, "se esperaba un bloque libre de 6+ paginas (free=%d size=%zu)", blk_is_free(m), blk_size(m));
+        CHECKF(blk_is_free(m) && blk_size(m) >= 6 * PG,
+               "se esperaba un bloque libre de 6+ paginas (free=%d size=%zu)", blk_is_free(m), blk_size(m));
         uintptr_t lo = ((uintptr_t)(m + 1) + sizeof(FreeBlock) + PG - 1) & ~(uintptr_t)(PG - 1);
         uintptr_t hi = ((uintptr_t)(m + 1) + blk_size(m)) & ~(uintptr_t)(PG - 1);
         CHECK(hi > lo);
@@ -813,10 +918,11 @@ static void release_scenario(size_t off, int run_blocks, bool check_resident) {
         CHECKF(mincore((void *)lo, npages * PG, vec) == 0, "mincore fallo (errno %d)", errno);
         size_t resident = 0;
         for (size_t i = 0; i < npages; i++) resident += vec[i] & 1;
-        CHECKF(resident == 0, "%zu de %zu paginas del hueco siguen residentes: no se devolvieron al SO", resident, npages);
+        CHECKF(resident == 0, "%zu de %zu paginas del hueco siguen residentes: no se devolvieron al SO",
+               resident, npages);
         free(vec);
 
-        for (int i = 0; i < run_blocks; i++) {                     /* el hueco tiene que seguir siendo usable */
+        for (int i = 0; i < run_blocks; i++) {
             run[i] = ALLOC(512);
             fill(run[i], 512, 3000u + (unsigned)i);
         }
@@ -843,7 +949,7 @@ static void test_release_returns_pages_to_the_os(void) {
 
 static void test_release_offset_sweep(void) {
     NEED_REGION(1UL << 20);
-    const size_t offs[] = {0, 16, 32, 48, 1024, 2048, PG - 48, PG - 32, PG - 16};   /* PG se conoce en runtime */
+    const size_t offs[] = {0, 16, 32, 48, 1024, 2048, PG - 48, PG - 32, PG - 16};
     for (size_t i = 0; i < sizeof offs / sizeof offs[0]; i++) release_scenario(offs[i], 40, false);
 }
 
@@ -886,7 +992,9 @@ static void test_stress_random_ops(void) {
                 case 1: case 2: case 3: case 4:
                 case 5:  n = 513 + (r >> 8) % 3584;    break;       /* 25% grandes     */
                 case 6:  n = (r >> 8) % 4;             break;       /*  5% 0..3 bytes  */
-                default: n = 1 + (r >> 8) % 512;       break;       /* 65% chicos      */
+                case 7: case 8: case 9:
+                case 10: n = 1 + (r >> 8) % 16;        break;       /* 20% slab small  */
+                default: n = 17 + (r >> 8) % 496;      break;       /* 45% medium      */
             }
             live[i].p = ALLOC(n);
             live[i].n = n; live[i].seed = (unsigned)op;
@@ -899,7 +1007,6 @@ static void test_stress_random_ops(void) {
     check_clean();
 }
 
-/* Fragmentacion: muchos huecos de tamaños distintos, y despues pedidos que a veces entran y a veces no. */
 static void test_stress_fragmentation_pattern(void) {
     NEED_REGION(8UL << 20);
     enum { N = 3000, M = 1500 };
@@ -907,12 +1014,12 @@ static void test_stress_fragmentation_pattern(void) {
     size_t *n = calloc(N + M, sizeof *n);
     CHECK(p && n);
     uint64_t rng = 777;
-    for (int i = 0; i < N; i++) { n[i] = 16 + rng_next(&rng) % 497; p[i] = ALLOC(n[i]); fill(p[i], n[i], (unsigned)i); }
-    for (int i = 0; i < N; i += 2) { mi_free(p[i]); p[i] = NULL; }                  /* ~1500 huecos */
+    for (int i = 0; i < N; i++) { n[i] = 32 + rng_next(&rng) % 481; p[i] = ALLOC(n[i]); fill(p[i], n[i], (unsigned)i); }
+    for (int i = 0; i < N; i += 2) { mi_free(p[i]); p[i] = NULL; }
     check_heap();
     for (int i = 1; i < N; i += 2) CHECK_PATTERN(p[i], n[i], (unsigned)i);
     for (int i = N; i < N + M; i++) {
-        n[i] = 16 + rng_next(&rng) % 497;
+        n[i] = 32 + rng_next(&rng) % 481;
         p[i] = ALLOC(n[i]);
         fill(p[i], n[i], (unsigned)i);
         if (i % 200 == 0) check_heap();
@@ -924,19 +1031,18 @@ static void test_stress_fragmentation_pattern(void) {
     free(p); free(n);
 }
 
-/* La busqueda tiene que saltear miles de huecos chicos y no devolver uno que no alcanza. */
 static void test_stress_search_skips_small_holes(void) {
     NEED_REGION(4UL << 20);
     enum { N = 4000 };
     void *p[N];
-    for (int i = 0; i < N; i++) { p[i] = ALLOC(16); fill(p[i], 16, (unsigned)i); }
-    for (int i = 1; i < N; i += 2) { mi_free(p[i]); p[i] = NULL; }                  /* 2000 huecos de 16 */
+    for (int i = 0; i < N; i++) { p[i] = ALLOC(32); fill(p[i], 32, (unsigned)i); }
+    for (int i = 1; i < N; i += 2) { mi_free(p[i]); p[i] = NULL; }
     check_heap();
     void *big = ALLOC(512);
     CHECKF(blk_size(BLOCK_OF(big)) >= 512, "devolvio un bloque de %zu para un pedido de 512", blk_size(BLOCK_OF(big)));
     fill(big, 512, 4242);
     check_heap();
-    for (int i = 0; i < N; i += 2) CHECK_PATTERN(p[i], 16, (unsigned)i);
+    for (int i = 0; i < N; i += 2) CHECK_PATTERN(p[i], 32, (unsigned)i);
     CHECK_PATTERN(big, 512, 4242);
     for (int i = 0; i < N; i += 2) mi_free(p[i]);
     mi_free(big);
@@ -956,7 +1062,7 @@ static void *thread_worker(void *v) {
     memset(ptr, 0, sizeof ptr); memset(len, 0, sizeof len); memset(seed, 0, sizeof seed);
     uint64_t rng = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)(a->id + 1) * 0x1234567ULL);
 
-    pthread_barrier_wait(a->barrier);              /* las primeras alocaciones compiten entre si */
+    pthread_barrier_wait(a->barrier);
     for (int it = 0; it < a->iters; it++) {
         int s = (int)(rng_next(&rng) % WIN);
         if (ptr[s]) {
@@ -994,15 +1100,14 @@ static void run_threads(int nthreads, int iters, size_t maxSize) {
     }
     for (int i = 0; i < nthreads; i++) pthread_join(th[i], NULL);
     pthread_barrier_destroy(&bar);
-    check_heap();
-    if (smallMediumFirst != NULL) check_clean();
+    check_clean();
 }
 
-static void test_threads_small_blocks(void)   { NEED_REGION(8UL << 20); run_threads(8, 20000, 512); }
-static void test_threads_mixed_sizes(void)    { NEED_REGION(8UL << 20); run_threads(4, 3000, 100000); }
-static void test_threads_tight_churn(void)    { NEED_REGION(8UL << 20); run_threads(16, 5000, 64); }   /* todos pelean por la cabeza de la lista */
+static void test_threads_small_slab_contention(void) { NEED_REGION(8UL << 20); run_threads(16, 15000, 16); }
+static void test_threads_small_and_medium(void)      { NEED_REGION(8UL << 20); run_threads(8, 20000, 512); }
+static void test_threads_mixed_sizes(void)           { NEED_REGION(8UL << 20); run_threads(4, 3000, 100000); }
+static void test_threads_tight_churn(void)           { NEED_REGION(8UL << 20); run_threads(16, 5000, 64); }
 
-/* Productores que alocan y consumidores que liberan en OTRO thread. */
 #define QCAP 256
 typedef struct { void *p; size_t n; unsigned seed; } Item;
 typedef struct {
@@ -1069,8 +1174,7 @@ static void test_threads_cross_thread_free(void) {
     for (int i = 0; i < 2; i++) CHECK(pthread_create(&ct[i], NULL, consumer_thread, NULL) == 0);
     for (int i = 0; i < 2; i++) pthread_join(pt[i], NULL);
     for (int i = 0; i < 2; i++) pthread_join(ct[i], NULL);
-    check_heap();
-    if (smallMediumFirst != NULL) check_clean();
+    check_clean();
 }
 
 /* ========================================================================= */
@@ -1080,7 +1184,7 @@ static void test_threads_cross_thread_free(void) {
 typedef struct {
     const char *name;
     void (*fn)(void);
-    int expect_sig;        /* 0 = tiene que terminar bien; si no, la señal esperada */
+    int expect_sig;
     unsigned timeout_s;
 } Test;
 
@@ -1089,6 +1193,10 @@ typedef struct {
 #define T_SIG(f, sg)  { #f, f, (sg), 30 }
 
 static const Test TESTS[] = {
+    T(test_small_bitmap_exact_routing_and_capacity),
+    T(test_small_reuse_after_free),
+    T_SIG(test_small_double_free_aborts, SIGABRT),
+
     T(test_basic_alignment_and_no_overlap),
     T(test_basic_payload_fully_writable),
     T(test_basic_free_null_is_noop),
@@ -1097,7 +1205,7 @@ static const Test TESTS[] = {
 
     T(test_meta_first_block_has_no_prev),
     T(test_meta_prev_bit_sync_on_free_and_realloc),
-    T(test_meta_unsplit_block_stays_small_after_free),
+    T(test_meta_unsplit_block_stays_medium_after_free),
 
     T(test_reuse_freed_block_is_first_candidate),
     T(test_split_leaves_free_remainder_in_list),
@@ -1105,18 +1213,18 @@ static const Test TESTS[] = {
     T(test_coalescing_all_free_orders),
     T(test_coalescing_free_all_in_shuffled_order),
     T(test_free_does_not_corrupt_neighbors),
-    T_SIG(test_double_free_aborts, SIGABRT),
+    T_SIG(test_medium_double_free_aborts, SIGABRT),
 
     T(test_large_basic),
-    T(test_large_threshold_between_small_and_large),
+    T(test_large_threshold_between_medium_and_large),
     T(test_large_free_really_unmaps),
     T(test_large_free_order_and_independence),
-    T(test_small_and_large_interleaved),
+    T(test_small_medium_and_large_interleaved),
 
     T(test_edge_size_overflow_returns_null),
     T(test_edge_absurd_size_returns_null_and_allocator_survives),
-    T(test_edge_failed_init_mmap_is_retryable),
-    T(test_region_exhaustion_returns_null),
+    T(test_edge_failed_init_mmap_falls_back_and_is_retryable),
+    T(test_region_exhaustion_falls_back_to_large),
     T(test_misc_cleanDebug_resets_all_state),
 
     T(test_region_every_block_inside_enabled_pages),
@@ -1133,7 +1241,8 @@ static const Test TESTS[] = {
     T_SLOW(test_stress_fragmentation_pattern),
     T_SLOW(test_stress_search_skips_small_holes),
 
-    T_SLOW(test_threads_small_blocks),
+    T_SLOW(test_threads_small_slab_contention),
+    T_SLOW(test_threads_small_and_medium),
     T_SLOW(test_threads_mixed_sizes),
     T_SLOW(test_threads_tight_churn),
     T_SLOW(test_threads_cross_thread_free),
@@ -1142,7 +1251,6 @@ static const Test TESTS[] = {
 
 static const char *C_OK = "", *C_BAD = "", *C_DIM = "", *C_OFF = "";
 
-/* Muestra (con sangria) lo que el test escribio en stderr. */
 static void dump_captured(FILE *f) {
     if (!f) return;
     rewind(f);
@@ -1155,8 +1263,6 @@ static void dump_captured(FILE *f) {
     }
 }
 
-/* Devuelve 1 si paso, 0 si fallo, 2 si se salteo. El stderr del hijo se captura y se imprime
- * debajo de la linea de estado, asi cada FAIL/SKIP trae su motivo pegado. */
 static int run_forked(const Test *t) {
     fflush(stdout); fflush(stderr);
     FILE *cap = tmpfile();
@@ -1164,7 +1270,7 @@ static int run_forked(const Test *t) {
     if (pid < 0) { perror("fork"); if (cap) fclose(cap); return 0; }
     if (pid == 0) {
         if (cap) dup2(fileno(cap), STDERR_FILENO);
-        if (!g_verbose) {                          /* silencia el printf del allocator (DEBUGGIN) */
+        if (!g_verbose) {
             int fd = open("/dev/null", O_WRONLY);
             if (fd >= 0) { dup2(fd, STDOUT_FILENO); close(fd); }
         }
@@ -1175,7 +1281,7 @@ static int run_forked(const Test *t) {
     int st = 0;
     waitpid(pid, &st, 0);
 
-    int res = 0;                                   /* 1 = ok, 0 = fail, 2 = skip */
+    int res = 0;
     char note[200] = "";
     if (WIFEXITED(st)) {
         int code = WEXITSTATUS(st);
@@ -1214,7 +1320,7 @@ static int run_forked(const Test *t) {
     return res;
 }
 
-int main(int argc, char **argv) {	
+int main(int argc, char **argv) {
     const char *filter = NULL;
     int list = 0, fast = 0;
     for (int i = 1; i < argc; i++) {
@@ -1231,12 +1337,12 @@ int main(int argc, char **argv) {
     if (isatty(1)) { C_OK = "\033[32m"; C_BAD = "\033[31m"; C_DIM = "\033[2m"; C_OFF = "\033[0m"; }
 
     struct rlimit rl = {0, 0};
-    setrlimit(RLIMIT_CORE, &rl);                   /* sin archivos core cuando un test crashea */
+    setrlimit(RLIMIT_CORE, &rl);
 
     int ran = 0, passed = 0, skipped = 0;
     for (size_t i = 0; i < NTESTS; i++) {
         if (filter && !strstr(TESTS[i].name, filter)) continue;
-        if (fast && TESTS[i].timeout_s > 30) continue;          /* los T_SLOW */
+        if (fast && TESTS[i].timeout_s > 30) continue;
         ran++;
         if (g_nofork) {
             printf("[ RUN  ] %s (en este proceso)\n", TESTS[i].name);
@@ -1248,7 +1354,7 @@ int main(int argc, char **argv) {
             if (r == 2) skipped++; else passed += r;
         }
     }
-    printf("\n[v7_unit_tests version %d] %d/%d tests pasaron", SUITE_VERSION, passed, ran - skipped);
+    printf("\n[v8_unit_tests version %d] %d/%d tests pasaron", SUITE_VERSION, passed, ran - skipped);
     if (skipped) printf(" (%d salteados)", skipped);
     printf("\n");
     return passed == ran - skipped ? 0 : 1;

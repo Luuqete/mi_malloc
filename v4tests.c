@@ -10,7 +10,7 @@
 #include <signal.h>
 #include <errno.h>
 
-#include "./mimalloc.h"
+#include "./mimalloc_testing.h"
 
 
 /* ============================================================
@@ -40,13 +40,13 @@
 
 #define BLOCK_OF(p)       ((Block *)(p) - 1)
 
-extern char *sectionBrk;
+extern uintptr_t sectionBrk;
 
 
 /* Siguiente bloque físico, o NULL si es el último. */
 static Block *blk_next(Block *b)
 {
-    char *n = (char *)(b + 1) + blk_size(b);
+    uintptr_t n = (uintptr_t)(b + 1) + blk_size(b);
     return n < sectionBrk ? (Block *)n : NULL;
 }
 
@@ -90,13 +90,13 @@ static bool fits_size(size_t actual, size_t requested)
  */
 static bool check_heap(void)
 {
-    if (smallMediumFirst == NULL)
-        return smallMediumLast == NULL;
+    if (mediumFirst == NULL)
+        return mediumLast == NULL;
 
     Block *prev = NULL;
-    Block *b = smallMediumFirst;
+    Block *b = mediumFirst;
 
-    while ((char *)b < sectionBrk) {
+    while ((uintptr_t)b < sectionBrk) {
         if (((uintptr_t)(b + 1)) % ALIGNMENT != 0) {
             printf("       heap: payload de %p desalineado\n",
                    (void *)b);
@@ -143,15 +143,15 @@ static bool check_heap(void)
         b = (Block *)((char *)(b + 1) + blk_size(b));
     }
 
-    if ((char *)b != sectionBrk) {
+    if ((uintptr_t)b != sectionBrk) {
         printf("       heap: recorrido termina en %p; sectionBrk=%p\n",
                (void *)b, (void *)sectionBrk);
         return false;
     }
 
-    if (prev != smallMediumLast) {
-        printf("       heap: smallMediumLast=%p, último real=%p\n",
-               (void *)smallMediumLast, (void *)prev);
+    if (prev != mediumLast) {
+        printf("       heap: mediumLast=%p, último real=%p\n",
+               (void *)mediumLast, (void *)prev);
         return false;
     }
 
@@ -269,7 +269,7 @@ bool test_small_reuse(void)
 bool test_split_block(void)
 {
     void *ptr1 = mi_malloc(200);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
 
     if (ptr1 == NULL || guard == NULL)
         TEST_FAIL("asignación inicial falló");
@@ -318,7 +318,7 @@ bool test_split_block(void)
 bool test_split_and_reuse(void)
 {
     void *ptr1 = mi_malloc(300);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
 
     if (ptr1 == NULL || guard == NULL)
         TEST_FAIL("asignación inicial falló");
@@ -372,7 +372,7 @@ bool test_collapse_next(void)
 {
     void *a = mi_malloc(100);
     void *b = mi_malloc(100);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
 
     if (a == NULL || b == NULL || guard == NULL)
         TEST_FAIL("malloc falló");
@@ -409,7 +409,7 @@ bool test_collapse_previous(void)
 {
     void *a = mi_malloc(100);
     void *b = mi_malloc(100);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
 
     if (a == NULL || b == NULL || guard == NULL)
         TEST_FAIL("malloc falló");
@@ -420,7 +420,7 @@ bool test_collapse_previous(void)
     mi_free(a);
     mi_free(b);
 
-    if (smallMediumFirst != blockA)
+    if (mediumFirst != blockA)
         TEST_FAIL("el primer bloque cambió incorrectamente");
 
     if (blk_next(blockA) != blockG)
@@ -445,7 +445,7 @@ bool test_collapse_three_blocks(void)
     void *a = mi_malloc(100);
     void *b = mi_malloc(100);
     void *c = mi_malloc(100);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
 
     if (a == NULL || b == NULL || c == NULL || guard == NULL)
         TEST_FAIL("malloc falló");
@@ -489,7 +489,7 @@ bool test_no_collapse_through_allocated_block(void)
     void *a = mi_malloc(100);
     void *b = mi_malloc(100);
     void *c = mi_malloc(100);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
 
     if (a == NULL || b == NULL || c == NULL || guard == NULL)
         TEST_FAIL("malloc falló");
@@ -596,7 +596,7 @@ bool test_mmap_does_not_split(void)
     if (blk_size(block) != align_size(4096))
         TEST_FAIL("tamaño incorrecto del bloque grande");
 
-    if (smallMediumFirst != NULL)
+    if (mediumFirst != NULL)
         TEST_FAIL("se inicializó la reserva chica/mediana");
 
     mi_free(ptr);
@@ -808,8 +808,8 @@ bool test_many_allocations(void)
     if (!check_heap())
         TEST_FAIL("heap inconsistente tras liberar");
 
-    if (smallMediumFirst != smallMediumLast ||
-        !blk_is_free(smallMediumFirst))
+    if (mediumFirst != mediumLast ||
+        !blk_is_free(mediumFirst))
         TEST_FAIL("debería quedar un único bloque libre");
 
     TEST_PASS();

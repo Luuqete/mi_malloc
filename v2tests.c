@@ -1,7 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "mimalloc.h"
+#include "mimalloc_testing.h"
 
 typedef struct {
     int v1;

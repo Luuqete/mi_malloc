@@ -4,7 +4,7 @@
 #include <string.h>
 #include <stdint.h>
 
-#include "./mimalloc.h"
+#include "./mimalloc_testing.h"
 
 #define ASSERT(condition, message)                         \
     do {                                                   \
@@ -49,7 +49,7 @@ unsigned short tests_failed = 0;
 #define BLOCK_OF(p)       ((Block *)(p) - 1)
 
 /* Definida en mimalloc.c pero no declarada en el header. */
-extern char *sectionBrk;
+extern uintptr_t sectionBrk;
 
 /* Siguiente bloque fisico, o NULL si este es el ultimo. */
 static Block *blk_next(Block *b)
@@ -74,13 +74,13 @@ static Block *blk_prev(Block *b)
 /* Recorre el heap por aritmetica y verifica los invariantes. */
 static bool check_heap(void)
 {
-    if (smallMediumFirst == NULL)
-        return smallMediumLast == NULL;
+    if (mediumFirst == NULL)
+        return mediumLast == NULL;
 
     Block *prev = NULL;
-    Block *b = smallMediumFirst;
+    Block *b = mediumFirst;
 
-    while ((char *)b < sectionBrk) {
+    while ((uintptr_t)b < sectionBrk) {
         if (((uintptr_t)(b + 1)) % ALIGNMENT != 0) {
             printf("       heap: payload de %p desalineado\n", (void *)b);
             return false;
@@ -119,14 +119,14 @@ static bool check_heap(void)
         b = (Block *)((char *)(b + 1) + blk_size(b));
     }
 
-    if ((char *)b != sectionBrk) {
+    if ((uintptr_t)b != sectionBrk) {
         printf("       heap: el recorrido termina en %p y sectionBrk es %p\n",
                (void *)b, (void *)sectionBrk);
         return false;
     }
-    if (prev != smallMediumLast) {
+    if (prev != mediumLast) {
         printf("       heap: smallMediumLast=%p pero el ultimo real es %p\n",
-               (void *)smallMediumLast, (void *)prev);
+               (void *)mediumLast, (void *)prev);
         return false;
     }
     return true;
@@ -135,9 +135,9 @@ static bool check_heap(void)
 /* Heap sin inicializar, o formado por un unico bloque libre. */
 static bool heap_is_clean(void)
 {
-    if (smallMediumFirst == NULL)
+    if (mediumFirst == NULL)
         return true;
-    return smallMediumFirst == smallMediumLast && blk_is_free(smallMediumFirst);
+    return mediumFirst == mediumLast && blk_is_free(mediumFirst);
 }
 
 #define PRECONDITION() \
@@ -162,9 +162,10 @@ void test_collapse_two_Blocks(void)
 
     void *a = mi_malloc(100);
     void *b = mi_malloc(100);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
 
     Block *BlockA = BLOCK_OF(a);
+    Block *BlockB = BLOCK_OF(b);
     Block *BlockG = BLOCK_OF(guard);
 
     mi_free(a);
@@ -203,7 +204,7 @@ void test_collapse_next(void)
     void *a = mi_malloc(100);
     void *b = mi_malloc(200);
     void *c = mi_malloc(300);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
 
     Block *BlockA = BLOCK_OF(a);
     Block *BlockB = BLOCK_OF(b);
@@ -302,7 +303,7 @@ void test_collapse_three_Blocks(void)
     void *a = mi_malloc(100);
     void *b = mi_malloc(200);
     void *c = mi_malloc(300);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
 
     Block *BlockA = BLOCK_OF(a);
     Block *BlockG = BLOCK_OF(guard);
@@ -343,7 +344,7 @@ void test_no_collapse_through_allocated_Block(void)
     void *a = mi_malloc(100);
     void *b = mi_malloc(200);
     void *c = mi_malloc(300);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
 
     Block *BlockA = BLOCK_OF(a);
     Block *BlockB = BLOCK_OF(b);
@@ -411,7 +412,7 @@ void test_split_Block(void)
     size_t sz_small = align_size(100);
 
     void *original = mi_malloc(512);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
     Block *originalBlock = BLOCK_OF(original);
     Block *guardBlock = BLOCK_OF(guard);
 
@@ -469,7 +470,7 @@ void test_split_and_reuse(void)
     PRECONDITION();
 
     void *large = mi_malloc(512);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
     mi_free(large);
 
     void *small = mi_malloc(100);
@@ -511,7 +512,7 @@ void test_split_then_collapse(void)
     PRECONDITION();
 
     void *large = mi_malloc(512);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
     Block *largeBlock = BLOCK_OF(large);
     size_t size_before_split = blk_size(largeBlock);
 
@@ -597,7 +598,7 @@ void test_unsplit_block_stays_small_after_free(void)
     PRECONDITION();
 
     void *a = mi_malloc(64);
-    void *guard = mi_malloc(16);
+    void *guard = mi_malloc(32);
     mi_free(a);                           // hueco libre de 64 bytes
 
     void *p = mi_malloc(48);              // 64 < 48 + header + MIN_SIZE: no se parte
@@ -635,7 +636,8 @@ void test_pointers_are_aligned(void)
     bool all_aligned = true;
     bool all_big_enough = true;
 
-    for (size_t i = 0; i < 64; i++) {
+	//Testeamos desde i=16 para bloques medianos
+    for (size_t i = 16; i < 64; i++) {
         p[i] = mi_malloc(i + 1);
         if (p[i] == NULL || ((uintptr_t)p[i]) % ALIGNMENT != 0)
             all_aligned = false;
@@ -652,7 +654,7 @@ void test_pointers_are_aligned(void)
     ASSERT(check_heap(),
            "El heap es consistente");
 
-    for (size_t i = 0; i < 64; i++)
+    for (size_t i = 16; i < 64; i++)
         mi_free(p[i]);
 
     ASSERT(heap_is_clean(),
@@ -674,8 +676,8 @@ void test_malloc_zero(void)
         ASSERT(((uintptr_t)p) % ALIGNMENT == 0,
                "El puntero de mi_malloc(0) esta alineado");
 
-        ASSERT(blk_size(BLOCK_OF(p)) >= MIN_SIZE,
-               "El bloque de mi_malloc(0) tiene al menos MIN_SIZE bytes de payload");
+        ASSERT(((char*)p >= smallSectionStart && (char*)p < smallSectionEnd),
+               "mi_malloc(0) devuelve un smallblock");
 
         ASSERT(p != q,
                "mi_malloc(0) y otra alocacion devuelven punteros distintos");

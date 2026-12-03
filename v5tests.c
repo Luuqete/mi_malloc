@@ -11,7 +11,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 
-#include "./mimalloc.h"
+#include "./mimalloc_testing.h"
 
 #define THREADS 32
 #define ITERATIONS 150
@@ -34,7 +34,7 @@
 #define blk_prev_size(b) ((b)->prev_size & ~(size_t)T_FREE)
 #define blk_prev_free(b) (((b)->prev_size & T_FREE) != 0)
 
-extern char *sectionBrk;
+extern uintptr_t sectionBrk;
 
 
 /* ============================================================
@@ -351,11 +351,11 @@ bool test_list_integrity(void)
 {
     printf("test_list_integrity: ");
 
-    if (smallMediumFirst == NULL) {
-        if (smallMediumLast != NULL)
+    if (mediumFirst == NULL) {
+        if (mediumLast != NULL)
             TEST_FAIL("heap vacío con smallMediumLast no NULL");
 
-        if (sectionBrk != NULL)
+        if (sectionBrk != 0)
             TEST_FAIL("sectionBrk no coincide con heap vacío");
 
         TEST_PASS();
@@ -363,9 +363,9 @@ bool test_list_integrity(void)
     }
 
     Block *previous = NULL;
-    Block *current = smallMediumFirst;
+    Block *current = mediumFirst;
 
-    while ((char *)current < sectionBrk) {
+    while ((uintptr_t)current < sectionBrk) {
         if ((uintptr_t)(current + 1) % ALIGNMENT != 0)
             TEST_FAIL("payload desalineado");
 
@@ -394,10 +394,10 @@ bool test_list_integrity(void)
                             + blk_size(current));
     }
 
-    if ((char *)current != sectionBrk)
+    if ((uintptr_t)current != sectionBrk)
         TEST_FAIL("recorrido no termina en sectionBrk");
 
-    if (previous != smallMediumLast)
+    if (previous != mediumLast)
         TEST_FAIL("smallMediumLast incorrecto");
 
     TEST_PASS();
